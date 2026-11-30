@@ -12,9 +12,15 @@ from ..core.logging_config import (
 )
 from ..database import SessionLocal, get_db
 from ..schemas.common import ApiResponse
-from ..schemas.qa import QaAskRequest
+from ..schemas.qa import (
+    QaAskRequest,
+    QaRenameRequest,
+    QaSessionDetail,
+    QaSessionItem,
+)
 from ..services.async_tasks import create_task, execute_task
 from ..services.qa_service import answer_question
+from ..services import qa_session_service
 
 router = APIRouter(prefix="/qa", tags=["qa"])
 
@@ -48,7 +54,7 @@ def ask(payload: QaAskRequest, background_tasks: BackgroundTasks, db: Session = 
 
 
 def _run_qa_task(payload: QaAskRequest, request_id: str) -> dict:
-    """后台任务：执行分类、检索、生成与校验，返回任务结果结构。"""
+    """后台任务：执行分类、检索、生成与校验，返回任务结果结构；成功后落库会话。"""
     db = SessionLocal()
     session_token = set_session_id(payload.session_id)
     try:
@@ -61,6 +67,11 @@ def _run_qa_task(payload: QaAskRequest, request_id: str) -> dict:
         )
         result["session_id"] = payload.session_id
         result["request_id"] = request_id
+        try:
+            qa_session_service.record_exchange(db, payload.session_id, payload.question, result)
+        except Exception as e:  # 落库失败不影响问答返回
+            logger.warning("问答会话落库失败 session_id=%s：%s", payload.session_id, e)
+            db.rollback()
         audit.info(
             "知识问答完成 request_id=%s category=%s hit=%s answerable=%s latency_ms=%s",
             request_id,
@@ -73,3 +84,47 @@ def _run_qa_task(payload: QaAskRequest, request_id: str) -> dict:
     finally:
         reset_session_id(session_token)
         db.close()
+
+
+@router.get(
+    "/sessions",
+    response_model=ApiResponse[list[QaSessionItem]],
+    summary="会话历史列表（keyword 按标题过滤，软删除过滤）",
+)
+def list_sessions(keyword: str | None = None, db: Session = Depends(get_db)):
+    return ApiResponse.ok(qa_session_service.list_sessions(db, keyword))
+
+
+@router.get(
+    "/sessions/{session_id}",
+    response_model=ApiResponse[QaSessionDetail],
+    summary="会话详情（含消息列表，assistant 消息含完整结果字段）",
+)
+def session_detail(session_id: str, db: Session = Depends(get_db)):
+    detail = qa_session_service.get_session_detail(db, session_id)
+    if detail is None:
+        return ApiResponse.fail("会话不存在或已删除", code=404)
+    return ApiResponse.ok(detail)
+
+
+@router.patch(
+    "/sessions/{session_id}",
+    response_model=ApiResponse[QaSessionItem],
+    summary="重命名会话",
+)
+def rename_session(session_id: str, payload: QaRenameRequest, db: Session = Depends(get_db)):
+    renamed = qa_session_service.rename_session(db, session_id, payload.title)
+    if renamed is None:
+        return ApiResponse.fail("会话不存在或已删除", code=404)
+    return ApiResponse.ok(renamed)
+
+
+@router.delete(
+    "/sessions/{session_id}",
+    response_model=ApiResponse[None],
+    summary="删除会话（软删除，消息保留）",
+)
+def delete_session(session_id: str, db: Session = Depends(get_db)):
+    if not qa_session_service.delete_session(db, session_id):
+        return ApiResponse.fail("会话不存在或已删除", code=404)
+    return ApiResponse.ok()

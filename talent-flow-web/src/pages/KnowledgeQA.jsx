@@ -6,10 +6,11 @@ import { API_BASE, apiFetch, pollTask } from '../utils/api'
 import { clearActiveRequestId, setActiveRequestId } from '../utils/requestContext'
 
 /**
- * 招聘知识问答页（单栏对话式）
+ * 招聘知识问答页（对话区 + 右侧会话历史）
  *
- * 会话与追问上下文仅保存在前端内存：pending_intent 随下一条请求回传，
- * 刷新页面即开始新会话。问题分类、检索、生成与校验全部由后端完成。
+ * 会话与追问上下文持久化在后端（qa_sessions / qa_messages）：
+ * 首问成功后自动保存，可从右侧历史面板切换、搜索、重命名与删除。
+ * 问题分类、检索、生成与校验全部由后端完成。
  */
 
 const QUICK_QUESTIONS = [
@@ -23,6 +24,49 @@ function newSessionId() {
   return typeof crypto !== 'undefined' && crypto.randomUUID
     ? crypto.randomUUID().replace(/-/g, '').slice(0, 16)
     : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
+}
+
+function fmtSessionTime(value) {
+  if (!value) return ''
+  const d = new Date(value)
+  if (Number.isNaN(d.getTime())) return ''
+  const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  const date = `${d.getMonth() + 1}/${d.getDate()}`
+  return d.getFullYear() === new Date().getFullYear() ? `${date} ${hhmm}` : `${d.getFullYear()}/${date} ${hhmm}`
+}
+
+// 拉取会话历史列表（keyword 按标题过滤）
+async function fetchSessionList(keyword) {
+  const params = keyword ? `?keyword=${encodeURIComponent(keyword)}` : ''
+  const res = await apiFetch(`${API_BASE}/qa/sessions${params}`)
+  const json = await res.json()
+  if (!res.ok || json.code !== 0) throw new Error(json.message || '会话列表查询失败')
+  return json.data || []
+}
+
+// 拉取会话详情（含消息，assistant 消息带完整结果字段）
+async function fetchSessionDetail(sessionId) {
+  const res = await apiFetch(`${API_BASE}/qa/sessions/${sessionId}`)
+  const json = await res.json()
+  if (!res.ok || json.code !== 0) throw new Error(json.message || '会话详情查询失败')
+  return json.data
+}
+
+async function renameSessionApi(sessionId, title) {
+  const res = await apiFetch(`${API_BASE}/qa/sessions/${sessionId}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title }),
+  })
+  const json = await res.json()
+  if (!res.ok || json.code !== 0) throw new Error(json.message || '重命名失败')
+  return json.data
+}
+
+async function deleteSessionApi(sessionId) {
+  const res = await apiFetch(`${API_BASE}/qa/sessions/${sessionId}`, { method: 'DELETE' })
+  const json = await res.json()
+  if (!res.ok || json.code !== 0) throw new Error(json.message || '删除失败')
 }
 
 function candidateLabel(candidate) {
@@ -115,9 +159,34 @@ export default function KnowledgeQA() {
   const [thinking, setThinking] = useState(false)
   const [pendingIntent, setPendingIntent] = useState(null)
   const [confirmOpen, setConfirmOpen] = useState(false)
-  const sessionIdRef = useRef(newSessionId())
+  const [sessionId, setSessionId] = useState(newSessionId())
+  // 右侧会话历史面板
+  const [sessions, setSessions] = useState([])
+  const [sessionsLoading, setSessionsLoading] = useState(false)
+  const [sessionKeyword, setSessionKeyword] = useState('')
+  const [renameTarget, setRenameTarget] = useState(null)
+  const [renameValue, setRenameValue] = useState('')
+  const [deleteTargetId, setDeleteTargetId] = useState(null)
   const listRef = useRef(null)
   const requestIdRef = useRef(null)
+
+  // 会话列表刷新：挂载时与搜索关键词变化时调用，提问成功后也会触发
+  const refreshSessions = async (keyword = sessionKeyword) => {
+    setSessionsLoading(true)
+    try {
+      setSessions(await fetchSessionList(keyword))
+    } catch {
+      // 列表加载失败不打断对话，仅清空
+      setSessions([])
+    } finally {
+      setSessionsLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    refreshSessions()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionKeyword])
 
   // 新消息或思考态变化时滚动到底部
   useEffect(() => {
@@ -150,7 +219,7 @@ export default function KnowledgeQA() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           question,
-          session_id: sessionIdRef.current,
+          session_id: sessionId,
           history: buildHistory(),
           pending_intent: pendingIntent,
         }),
@@ -176,6 +245,7 @@ export default function KnowledgeQA() {
         },
       ])
       setPendingIntent(data.pending_intent || null)
+      refreshSessions()
     } catch (e) {
       setMessages((prev) => [
         ...prev,
@@ -215,122 +285,282 @@ export default function KnowledgeQA() {
     showToast(`${citation.document_name} · ${citation.document_id} · ${citation.segment_id}`)
   }
 
-  const resetSession = () => {
-    setConfirmOpen(false)
+  // 清空当前对话（不删除服务端历史），回到新建态
+  const startNewSession = () => {
     if (requestIdRef.current) clearActiveRequestId(requestIdRef.current)
+    requestIdRef.current = null
     setThinking(false)
     setMessages([])
     setInput('')
     setPendingIntent(null)
-    sessionIdRef.current = newSessionId()
+    setSessionId(newSessionId())
+  }
+
+  const resetSession = () => {
+    setConfirmOpen(false)
+    startNewSession()
     showToast('已开启新的对话')
   }
 
+  // 打开历史会话：还原消息与追问上下文
+  const openSession = async (targetId) => {
+    if (thinking || targetId === sessionId) return
+    try {
+      const detail = await fetchSessionDetail(targetId)
+      const restored = (detail.messages || []).map((m) =>
+        m.role === 'user'
+          ? { id: `u-${m.id}`, role: 'user', text: m.content }
+          : {
+              id: `a-${m.id}`,
+              role: 'assistant',
+              category: m.category,
+              hit: Boolean(m.hit),
+              answer: m.answer || {},
+              job: m.job || null,
+              pendingIntent: m.pending_intent || null,
+            },
+      )
+      if (requestIdRef.current) clearActiveRequestId(requestIdRef.current)
+      requestIdRef.current = null
+      setThinking(false)
+      setMessages(restored)
+      const lastAssistant = [...restored].reverse().find((m) => m.role === 'assistant')
+      setPendingIntent(lastAssistant?.pendingIntent || null)
+      setInput('')
+      setSessionId(targetId)
+    } catch (e) {
+      showToast(`会话加载失败：${e.message}`, 'error')
+    }
+  }
+
+  // 重命名会话（回答生成中禁止操作）
+  const openRename = (session) => {
+    if (thinking) return
+    setRenameTarget(session)
+    setRenameValue(session.title)
+  }
+
+  const submitRename = async () => {
+    const target = renameTarget
+    const title = renameValue.trim()
+    setRenameTarget(null)
+    setRenameValue('')
+    if (!target || !title || title === target.title) return
+    try {
+      await renameSessionApi(target.session_id, title)
+      refreshSessions()
+      showToast('已重命名')
+    } catch (e) {
+      showToast(`重命名失败：${e.message}`, 'error')
+    }
+  }
+
+  // 删除会话（回答生成中禁止操作）；删除当前会话时回到新建态
+  const openDelete = (session) => {
+    if (thinking) return
+    setDeleteTargetId(session.session_id)
+  }
+
+  const submitDelete = async () => {
+    const targetId = deleteTargetId
+    setDeleteTargetId(null)
+    if (!targetId) return
+    try {
+      await deleteSessionApi(targetId)
+      if (targetId === sessionId) startNewSession()
+      refreshSessions()
+      showToast('会话已删除')
+    } catch (e) {
+      showToast(`删除失败：${e.message}`, 'error')
+    }
+  }
+
   return (
-    <section className="p-4 md:p-8 max-w-[1440px] mx-auto">
-      {/* 对话区：内容占满页面，新建对话为右上角悬浮按钮 */}
-      <div className="relative rounded-xl border border-slate-200 bg-white shadow-sm flex flex-col h-[calc(100vh-5.5rem)] md:h-[calc(100vh-8rem)] min-h-[440px]">
-        <button
-          onClick={() => setConfirmOpen(true)}
-          title="新建对话"
-          aria-label="新建对话"
-          className="absolute right-3 top-3 z-10 flex h-9 w-9 items-center justify-center rounded-full border border-slate-300 bg-white/95 text-slate-600 shadow-sm hover:bg-slate-50 hover:text-slate-900"
-        >
-          <Icon icon="solar:add-circle-outline" width={18} />
-        </button>
+    <section className="px-4 pb-4 pt-2 md:px-8 md:pb-8 md:pt-4 max-w-[1440px] mx-auto">
+      <div className="flex flex-col lg:flex-row gap-2">
+        {/* 对话区：小屏占满整行；新建对话在 lg 以上移入右侧会话历史面板 */}
+        <div className="relative rounded-xl border border-slate-200 bg-white shadow-sm flex flex-col h-[calc(100vh-5.5rem)] md:h-[calc(100vh-8rem)] min-h-[440px] flex-1 min-w-0">
+          <button
+            onClick={() => setConfirmOpen(true)}
+            title="新建对话"
+            aria-label="新建对话"
+            className="absolute right-3 top-3 z-10 flex h-9 w-9 items-center justify-center rounded-full border border-slate-300 bg-white/95 text-slate-600 shadow-sm hover:bg-slate-50 hover:text-slate-900 lg:hidden"
+          >
+            <Icon icon="solar:add-circle-outline" width={18} />
+          </button>
 
-        <div ref={listRef} className="flex-1 overflow-y-auto px-4 pb-4 pt-14 space-y-4">
-          {messages.length === 0 && !thinking ? (
-            <div>
-              <div className="rounded-2xl rounded-tl-sm bg-slate-50 px-4 py-3 text-sm leading-6 text-slate-700">
-                您好，我可以回答招聘制度相关问题：岗位要求、面试评价、流程规则与系统操作等。
-                答案会附带知识来源，检索不到依据时不会臆测。
-              </div>
-              <div className="mt-5 text-xs font-medium text-slate-500">可以这样问</div>
-              <div className="mt-2 grid gap-2 sm:grid-cols-2">
-                {QUICK_QUESTIONS.map((question) => (
-                  <button
-                    key={question}
-                    onClick={() => ask(question)}
-                    className="rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-left text-sm text-slate-700 hover:border-cyan-200 hover:bg-cyan-50"
-                  >
-                    <Icon
-                      icon="solar:magic-stick-3-outline"
-                      width={15}
-                      className="mr-1.5 text-cyan-600"
-                    />
-                    {question}
-                  </button>
-                ))}
-              </div>
-            </div>
-          ) : (
-            messages.map((message) =>
-              message.role === 'user' ? (
-                <div key={message.id} className="flex justify-end">
-                  <div className="max-w-[85%] rounded-2xl rounded-tr-sm bg-slate-900 px-4 py-2.5 text-sm leading-6 text-white">
-                    {message.text}
-                  </div>
+          <div ref={listRef} className="flex-1 overflow-y-auto px-4 pb-4 pt-14 lg:pt-4 space-y-4">
+            {messages.length === 0 && !thinking ? (
+              <div>
+                <div className="rounded-2xl rounded-tl-sm bg-slate-50 px-4 py-3 text-sm leading-6 text-slate-700">
+                  您好，我可以回答招聘制度相关问题：岗位要求、面试评价、流程规则与系统操作等。
+                  答案会附带知识来源，检索不到依据时不会臆测。
                 </div>
-              ) : (
-                <div key={message.id} className="flex justify-start">
-                  <div className="max-w-[92%] rounded-2xl rounded-tl-sm border border-slate-200 bg-slate-50 px-4 py-3">
-                    {message.category === 'out_of_scope' || message.category === 'ambiguous' ? (
-                      <FixedBubble
-                        message={{ ...message, onPickOption: pickOption }}
+                <div className="mt-5 text-xs font-medium text-slate-500">可以这样问</div>
+                <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                  {QUICK_QUESTIONS.map((question) => (
+                    <button
+                      key={question}
+                      onClick={() => ask(question)}
+                      className="rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-left text-sm text-slate-700 hover:border-cyan-200 hover:bg-cyan-50"
+                    >
+                      <Icon
+                        icon="solar:magic-stick-3-outline"
+                        width={15}
+                        className="mr-1.5 text-cyan-600"
                       />
-                    ) : (
-                      <AnswerCard message={message} onCitationClick={handleCitationClick} />
-                    )}
-                  </div>
+                      {question}
+                    </button>
+                  ))}
                 </div>
-              ),
-            )
-          )}
-
-          {thinking && (
-            <div className="flex justify-start">
-              <div className="rounded-2xl rounded-tl-sm bg-slate-50 px-4 py-3 text-sm text-slate-500">
-                <Icon
-                  icon="solar:refresh-circle-outline"
-                  width={16}
-                  className="mr-1.5 inline animate-spin"
-                />
-                正在检索制度并生成回答…
               </div>
+            ) : (
+              messages.map((message) =>
+                message.role === 'user' ? (
+                  <div key={message.id} className="flex justify-end">
+                    <div className="max-w-[85%] rounded-2xl rounded-tr-sm bg-slate-900 px-4 py-2.5 text-sm leading-6 text-white">
+                      {message.text}
+                    </div>
+                  </div>
+                ) : (
+                  <div key={message.id} className="flex justify-start">
+                    <div className="max-w-[92%] rounded-2xl rounded-tl-sm border border-slate-200 bg-slate-50 px-4 py-3">
+                      {message.category === 'out_of_scope' || message.category === 'ambiguous' ? (
+                        <FixedBubble
+                          message={{ ...message, onPickOption: pickOption }}
+                        />
+                      ) : (
+                        <AnswerCard message={message} onCitationClick={handleCitationClick} />
+                      )}
+                    </div>
+                  </div>
+                ),
+              )
+            )}
+
+            {thinking && (
+              <div className="flex justify-start">
+                <div className="rounded-2xl rounded-tl-sm bg-slate-50 px-4 py-3 text-sm text-slate-500">
+                  <Icon
+                    icon="solar:refresh-circle-outline"
+                    width={16}
+                    className="mr-1.5 inline animate-spin"
+                  />
+                  正在检索制度并生成回答…
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="border-t border-slate-200 p-3 md:p-4">
+            <div className="flex items-end gap-2">
+              <textarea
+                rows={1}
+                value={input}
+                disabled={thinking}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault()
+                    ask()
+                  }
+                }}
+                placeholder="输入招聘制度相关问题，Enter 发送 / Shift+Enter 换行"
+                className="flex-1 resize-none rounded-lg border border-slate-300 px-3 py-2 text-xs leading-5 outline-none placeholder:text-slate-400 focus:border-cyan-500 focus:ring-2 focus:ring-cyan-100 disabled:bg-slate-50 disabled:text-slate-400"
+              />
+              <button
+                onClick={() => ask()}
+                disabled={thinking || !input.trim()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Icon icon="solar:send-rounded" width={17} />
+                发送
+              </button>
             </div>
-          )}
+            <p className="mt-2 text-xs text-slate-400">
+              回答由知识库生成，涉及能力判定与流程裁决请以已发布标准或最新制度文件为准。
+            </p>
+          </div>
         </div>
 
-        <div className="border-t border-slate-200 p-3 md:p-4">
-          <div className="flex items-end gap-2">
-            <textarea
-              rows={1}
-              value={input}
-              disabled={thinking}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault()
-                  ask()
-                }
-              }}
-              placeholder="输入招聘制度相关问题，Enter 发送 / Shift+Enter 换行"
-              className="flex-1 resize-none rounded-lg border border-slate-300 px-3 py-2 text-xs leading-5 outline-none placeholder:text-slate-400 focus:border-cyan-500 focus:ring-2 focus:ring-cyan-100 disabled:bg-slate-50 disabled:text-slate-400"
-            />
+        {/* 右侧会话历史面板：lg 以上显示 */}
+        <aside className="hidden lg:flex flex-col w-72 flex-none rounded-xl border border-slate-200 bg-white shadow-sm h-[calc(100vh-8rem)] min-h-[440px]">
+          <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3.5">
+            <div className="flex items-baseline gap-2">
+              <h2 className="font-bold text-slate-900">会话历史</h2>
+              <span className="text-xs text-slate-400">{sessions.length}</span>
+            </div>
             <button
-              onClick={() => ask()}
-              disabled={thinking || !input.trim()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+              onClick={() => setConfirmOpen(true)}
+              title="新建对话"
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 hover:text-slate-900"
             >
-              <Icon icon="solar:send-rounded" width={17} />
-              发送
+              <Icon icon="solar:add-circle-outline" width={15} />
+              新建
             </button>
           </div>
-          <p className="mt-2 text-xs text-slate-400">
-            回答由知识库生成，涉及能力判定与流程裁决请以已发布标准或最新制度文件为准。
+          <div className="px-4 pt-3">
+            <input
+              value={sessionKeyword}
+              onChange={(e) => setSessionKeyword(e.target.value)}
+              placeholder="搜索会话标题"
+              className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs outline-none placeholder:text-slate-400 focus:border-cyan-500 focus:ring-2 focus:ring-cyan-100"
+            />
+          </div>
+          <div className="flex-1 space-y-1 overflow-y-auto px-2 py-3">
+            {sessionsLoading && (
+              <div className="px-4 py-6 text-center text-xs text-slate-400">加载中…</div>
+            )}
+            {!sessionsLoading && sessions.length === 0 && (
+              <div className="px-4 py-8 text-center">
+                <Icon icon="solar:chat-line-message-outline" width={28} className="mx-auto text-slate-300" />
+                <p className="mt-2 text-xs text-slate-500">{sessionKeyword ? '没有匹配的会话' : '暂无会话记录'}</p>
+                <p className="mt-1 text-xs text-slate-400">{sessionKeyword ? '换个关键词试试' : '发起提问后会自动保存'}</p>
+              </div>
+            )}
+            {sessions.map((s) => {
+              const active = s.session_id === sessionId
+              return (
+                <div key={s.session_id} className="group relative">
+                  <button
+                    onClick={() => openSession(s.session_id)}
+                    disabled={thinking}
+                    title={thinking ? '回答生成中，暂不能切换会话' : undefined}
+                    className={`w-full rounded-lg border-l-2 px-3 py-2.5 text-left transition-colors ${
+                      active
+                        ? 'border-cyan-500 bg-slate-50'
+                        : 'border-transparent hover:bg-slate-50'
+                    } ${thinking && !active ? 'cursor-not-allowed opacity-50' : ''}`}
+                  >
+                    <div className={`truncate text-sm ${active ? 'font-medium text-slate-900' : 'text-slate-700'}`}>
+                      {s.title}
+                    </div>
+                    <div className="mt-0.5 text-xs text-slate-400">{fmtSessionTime(s.last_message_at)}</div>
+                  </button>
+                  <div className="absolute right-2 top-2 hidden gap-1 group-hover:flex">
+                    <button
+                      onClick={() => openRename(s)}
+                      title="重命名"
+                      className="rounded border border-slate-200 bg-white p-1 text-slate-400 shadow-sm hover:text-slate-700"
+                    >
+                      <Icon icon="solar:pen-outline" width={13} />
+                    </button>
+                    <button
+                      onClick={() => openDelete(s)}
+                      title="删除会话"
+                      className="rounded border border-slate-200 bg-white p-1 text-slate-400 shadow-sm hover:text-rose-600"
+                    >
+                      <Icon icon="solar:trash-bin-trash-outline" width={13} />
+                    </button>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+          <p className="border-t border-slate-200 px-4 py-3 text-xs text-slate-400">
+            会话自动保存，可随时切换、搜索或重命名。
           </p>
-        </div>
+        </aside>
       </div>
 
       <Modal open={confirmOpen} onClose={() => setConfirmOpen(false)}>
@@ -340,7 +570,7 @@ export default function KnowledgeQA() {
           onClose={() => setConfirmOpen(false)}
         />
         <div className="px-6 py-5 text-sm leading-6 text-slate-600">
-          当前对话记录与追问上下文只保存在本页内存，新建对话后无法恢复。确认开始新的对话？
+          当前对话已自动保存，可随时在右侧会话历史中找回。确认开始新的对话？
         </div>
         <div className="flex justify-end gap-2 border-t border-slate-200 px-6 py-4">
           <button
@@ -354,6 +584,69 @@ export default function KnowledgeQA() {
             className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800"
           >
             确认新建
+          </button>
+        </div>
+      </Modal>
+
+      {/* 重命名会话弹窗 */}
+      <Modal open={Boolean(renameTarget)} onClose={() => setRenameTarget(null)}>
+        <ModalHeader
+          title="重命名会话"
+          subtitle={renameTarget?.title}
+          onClose={() => setRenameTarget(null)}
+        />
+        <div className="px-6 py-5">
+          <input
+            autoFocus
+            value={renameValue}
+            onChange={(e) => setRenameValue(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') submitRename()
+            }}
+            maxLength={128}
+            placeholder="输入新的会话标题"
+            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none placeholder:text-slate-400 focus:border-cyan-500 focus:ring-2 focus:ring-cyan-100"
+          />
+        </div>
+        <div className="flex justify-end gap-2 border-t border-slate-200 px-6 py-4">
+          <button
+            onClick={() => setRenameTarget(null)}
+            className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm text-slate-600 hover:bg-slate-50"
+          >
+            取消
+          </button>
+          <button
+            onClick={submitRename}
+            disabled={!renameValue.trim()}
+            className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            保存
+          </button>
+        </div>
+      </Modal>
+
+      {/* 删除会话确认弹窗 */}
+      <Modal open={Boolean(deleteTargetId)} onClose={() => setDeleteTargetId(null)}>
+        <ModalHeader
+          title="删除会话"
+          subtitle="删除后将不再显示在会话历史中"
+          onClose={() => setDeleteTargetId(null)}
+        />
+        <div className="px-6 py-5 text-sm leading-6 text-slate-600">
+          确认删除该会话？删除后无法恢复。
+        </div>
+        <div className="flex justify-end gap-2 border-t border-slate-200 px-6 py-4">
+          <button
+            onClick={() => setDeleteTargetId(null)}
+            className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm text-slate-600 hover:bg-slate-50"
+          >
+            取消
+          </button>
+          <button
+            onClick={submitDelete}
+            className="rounded-lg bg-rose-600 px-4 py-2 text-sm font-medium text-white hover:bg-rose-500"
+          >
+            删除
           </button>
         </div>
       </Modal>

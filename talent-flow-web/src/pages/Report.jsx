@@ -156,39 +156,50 @@ export default function Report() {
     [jobs, deptId]
   )
 
-  // 统计卡片（真实数据）
+  // 按部门/职位筛选后的候选人（统计卡片、筛选标签、列表均基于此范围；部门通过职位的 department_id 联动）
+  const scoped = useMemo(() => {
+    let list = candidates
+    if (jobId !== 'all') {
+      list = list.filter((c) => c.job_id === Number(jobId))
+    } else if (deptId !== 'all') {
+      const deptJobIds = new Set(jobs.filter((j) => String(j.department_id) === String(deptId)).map((j) => j.id))
+      list = list.filter((c) => deptJobIds.has(c.job_id))
+    }
+    return list
+  }, [candidates, jobs, jobId, deptId])
+
+  // 统计卡片（真实数据，随部门/职位筛选联动）
   const stats = useMemo(() => {
-    const total = candidates.length
-    const recommended = candidates.filter((c) => c.status === 'finish' && (scores[c.id] ?? 0) >= threshold).length
-    const scored = candidates.filter((c) => scores[c.id] != null)
+    const total = scoped.length
+    const recommended = scoped.filter((c) => c.status === 'finish' && (scores[c.id] ?? 0) >= threshold).length
+    const scored = scoped.filter((c) => scores[c.id] != null)
     const avg = scored.length ? (scored.reduce((s, c) => s + scores[c.id], 0) / scored.length).toFixed(1) : '—'
-    const pending = candidates.filter((c) => c.status === 'review').length
+    const pending = scoped.filter((c) => c.status === 'review').length
     return [
       { label: '已分析候选人', value: total, note: '含待确认与已确认', icon: 'solar:users-group-rounded-outline', iconClass: 'text-cyan-600' },
       { label: '推荐', value: recommended, note: `匹配分 ≥ ${threshold} 分`, icon: 'solar:stars-outline', iconClass: 'text-amber-500' },
       { label: '平均匹配分', value: avg, unit: avg === '—' ? '' : '分', note: `基于 ${scored.length} 位已打分候选人`, icon: 'solar:chart-2-outline', iconClass: 'text-violet-600' },
       { label: '待确认', value: pending, note: '已解析待人工确认', icon: 'solar:hourglass-line-outline', iconClass: 'text-amber-500' },
     ]
-  }, [candidates, scores, threshold])
+  }, [scoped, scores, threshold])
 
-  // 筛选标签（真实计数）
+  // 筛选标签（真实计数，随部门/职位筛选联动）
   const filterTabs = useMemo(() => {
-    const recommended = candidates.filter((c) => c.status === 'finish' && (scores[c.id] ?? 0) >= threshold).length
-    const pending = candidates.filter((c) => c.status === 'review').length
+    const recommended = scoped.filter((c) => c.status === 'finish' && (scores[c.id] ?? 0) >= threshold).length
+    const pending = scoped.filter((c) => c.status === 'review').length
     return [
-      { key: 'all', label: `全部 ${candidates.length}` },
+      { key: 'all', label: `全部 ${scoped.length}` },
       { key: 'recommended', label: `推荐 ${recommended}` },
       { key: 'pending', label: `待确认 ${pending}` },
     ]
-  }, [candidates, scores, threshold])
+  }, [scoped, scores, threshold])
 
   const filtered = useMemo(() => {
-    let list = candidates
-    if (jobId !== 'all') list = list.filter((c) => c.job_id === Number(jobId))
+    let list = scoped
     if (filter === 'recommended') list = list.filter((c) => c.status === 'finish' && (scores[c.id] ?? 0) >= threshold)
     if (filter === 'pending') list = list.filter((c) => c.status === 'review')
     return list
-  }, [candidates, jobId, filter, scores, threshold])
+  }, [scoped, filter, scores, threshold])
 
   // 分页
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE))

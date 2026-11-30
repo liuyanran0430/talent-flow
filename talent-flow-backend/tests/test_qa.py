@@ -583,6 +583,82 @@ def test_qa_ask_api_rejects_empty_question(client):
     assert response.status_code == 422
 
 
+# ---------- 会话历史 ----------
+
+def _ask_once(client, monkeypatch, session_id: str, question: str):
+    monkeypatch.setattr(qa_service, "classify_question", lambda *a, **k: OUT_OF_SCOPE)
+    response = client.post(
+        "/qa/ask",
+        json={"question": question, "session_id": session_id},
+        headers={"X-Session-ID": session_id},
+    )
+    assert response.status_code == 200
+    request_id = response.json()["data"]["request_id"]
+    task = client.get(f"/tasks/{request_id}")
+    assert task.json()["data"]["status"] == "success"
+    return task.json()["data"]["result"]
+
+
+def test_qa_session_recorded_and_listed(client, monkeypatch):
+    result = _ask_once(client, monkeypatch, "sess-hist", "今天天气怎么样？这是为了验证会话标题的默认截断规则")
+    assert result["session_id"] == "sess-hist"
+
+    listing = client.get("/qa/sessions").json()["data"]
+    assert len(listing) == 1
+    assert listing[0]["session_id"] == "sess-hist"
+    # 标题默认取首问前 20 字
+    assert listing[0]["title"] == "今天天气怎么样？这是为了验证会话标题的默认截断规则"[:20]
+    assert listing[0]["message_count"] == 2
+    assert listing[0]["last_message_at"]
+
+    detail = client.get("/qa/sessions/sess-hist").json()["data"]
+    assert [m["role"] for m in detail["messages"]] == ["user", "assistant"]
+    user, assistant = detail["messages"]
+    assert user["content"] == "今天天气怎么样？这是为了验证会话标题的默认截断规则"
+    assert assistant["category"] == OUT_OF_SCOPE
+    assert assistant["hit"] is False
+    assert assistant["answer"]["answer"] == OUT_OF_SCOPE_ANSWER
+
+
+def test_qa_session_same_session_accumulates_turns(client, monkeypatch):
+    _ask_once(client, monkeypatch, "sess-multi", "问题一？")
+    _ask_once(client, monkeypatch, "sess-multi", "问题二？")
+    detail = client.get("/qa/sessions/sess-multi").json()["data"]
+    assert len(detail["messages"]) == 4
+    assert [m["content"] for m in detail["messages"]][::2] == ["问题一？", "问题二？"]
+
+
+def test_qa_session_keyword_filter_and_order(client, monkeypatch):
+    _ask_once(client, monkeypatch, "sess-a", "岗位要求怎么写？")
+    _ask_once(client, monkeypatch, "sess-b", "面试评价怎么打分？")
+    names = {s["session_id"] for s in client.get("/qa/sessions").json()["data"]}
+    assert names == {"sess-a", "sess-b"}
+    filtered = client.get("/qa/sessions", params={"keyword": "面试"}).json()["data"]
+    assert [s["session_id"] for s in filtered] == ["sess-b"]
+
+
+def test_qa_session_rename_and_delete(client, monkeypatch):
+    _ask_once(client, monkeypatch, "sess-rd", "待确认是什么意思？")
+
+    renamed = client.patch("/qa/sessions/sess-rd", json={"title": "  状态机答疑  "})
+    assert renamed.status_code == 200
+    assert renamed.json()["data"]["title"] == "状态机答疑"
+
+    deleted = client.delete("/qa/sessions/sess-rd")
+    assert deleted.status_code == 200
+    assert client.get("/qa/sessions").json()["data"] == []
+    # 软删除后详情 404
+    gone = client.get("/qa/sessions/sess-rd").json()
+    assert gone["code"] == 404
+    # 重复删除同样 404
+    assert client.delete("/qa/sessions/sess-rd").json()["code"] == 404
+
+
+def test_qa_session_rename_requires_nonempty_title(client, monkeypatch):
+    response = client.patch("/qa/sessions/none", json={"title": " "})
+    assert response.status_code == 422
+
+
 # ---------- 历史摘要压缩 ----------
 
 def _make_turns(n: int) -> list[dict]:

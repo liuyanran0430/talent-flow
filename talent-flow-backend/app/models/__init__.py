@@ -7,6 +7,7 @@ from .kb_document import KbDocument, KbSegment
 from .kb_standard import KbStandard
 from .llm_run import LLMRun
 from .match import Match
+from .qa_session import QaMessage, QaSession
 from .requirement import RequirementItem
 from .resume import ResumeInfo
 from .template import RequirementTemplate, TemplateItem
@@ -26,4 +27,6 @@ __all__ = [
     "KbStandard",
     "KbDocument",
     "KbSegment",
+    "QaSession",
+    "QaMessage",
 ]
