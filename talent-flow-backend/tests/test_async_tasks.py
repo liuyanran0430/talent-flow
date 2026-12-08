@@ -148,6 +148,76 @@ def test_analyze_failure_keeps_review_status(client, db, monkeypatch):
     assert latest.status == "review"
 
 
+def test_analyze_auth_failure_seeds_default_fits(client, db, monkeypatch):
+    """401/402/403 鉴权/配额类失败：按岗位要求项生成默认建议（证据不足），匹配建议栏可人工标注。"""
+    import httpx
+    import openai
+
+    from app.models import JobFit, RequirementItem
+
+    job = _create_job(db, description="Python 后端")
+    db.add_all(
+        [
+            RequirementItem(job_id=job.id, name="Python", type="必须", importance="高"),
+            RequirementItem(job_id=job.id, name="SQL", type="必须", importance="中"),
+        ]
+    )
+    db.commit()
+    cand = _create_candidate(db, job.id, status="review")
+
+    request = httpx.Request("POST", "https://llm.example.com/v1/chat")
+
+    def _auth_error(*args, **kwargs):
+        raise openai.AuthenticationError("bad key", response=httpx.Response(401, request=request), body=None)
+
+    monkeypatch.setattr(resume_tasks, "parse_resume", _auth_error)
+    # 捕获 401/402/403 时的 events JSON 结构化记录
+    events: list[dict] = []
+    monkeypatch.setattr(resume_tasks, "write_structured_event", lambda ev: events.append(ev))
+
+    r = client.post(f"/resumes/{cand.id}/analyze")
+    request_id = r.json()["data"]["request_id"]
+    t = client.get(f"/tasks/{request_id}").json()["data"]
+    assert t["status"] == "failed"
+
+    # 结构化记录字段：错误码、错误信息、时间、当前用户 id、候选人 id
+    assert len(events) == 1
+    ev = events[0]
+    assert ev["event"] == "llm_auth_quota_error"
+    assert ev["data"]["error_code"] == 401
+    assert ev["data"]["error_message"]
+    assert ev["ts"]
+    assert ev["user_id"] == 1  # HR（首个创建的用户）
+    assert ev["data"]["candidate_id"] == cand.id
+    assert ev["request_id"] == request_id
+
+    db.expire_all()
+    latest = db.get(Candidate, cand.id)
+    assert latest.status == "review"
+    # 每个要求项生成一条默认建议（证据不足），HR 可在详情弹窗人工改为 满足/不满足
+    fits = db.query(JobFit).filter(JobFit.candidate_id == cand.id).all()
+    assert {f.requirement_item_id for f in fits} == {it.id for it in db.query(RequirementItem).all()}
+    assert all(f.suggestion == "证据不足" and not f.evidence for f in fits)
+
+
+def test_analyze_generic_failure_does_not_seed_fits(client, db, monkeypatch):
+    """非鉴权/配额类失败（如 5xx/网络）：不生成默认建议，保持原行为。"""
+    from app.models import JobFit, RequirementItem
+
+    job = _create_job(db, description="Python 后端")
+    db.add(RequirementItem(job_id=job.id, name="Python", type="必须", importance="高"))
+    db.commit()
+    cand = _create_candidate(db, job.id, status="review")
+    monkeypatch.setattr(resume_tasks, "parse_resume", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+
+    r = client.post(f"/resumes/{cand.id}/analyze")
+    request_id = r.json()["data"]["request_id"]
+    assert client.get(f"/tasks/{request_id}").json()["data"]["status"] == "failed"
+
+    db.expire_all()
+    assert db.query(JobFit).filter(JobFit.candidate_id == cand.id).count() == 0
+
+
 def test_recalculate_returns_request_id_when_candidates_exist(client, db, monkeypatch):
     """要求重算：有可重算候选人时返回 request_id，后台完成后任务为 success。"""
     job = _create_job(db, description="Python 后端")

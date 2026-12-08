@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session
 
 from ..core.logging_config import get_audit_logger, get_logger
 from ..database import get_db
+from ..deps import get_current_user, require_hr
 from ..schemas.common import ApiResponse
 from ..schemas.kb import (
     KbImportRequest,
@@ -15,7 +16,7 @@ from ..schemas.kb import (
 )
 from ..services.kb_service import KbStandardService, KbValidationError
 
-router = APIRouter(prefix="/kb", tags=["kb"])
+router = APIRouter(prefix="/kb", tags=["kb"], dependencies=[Depends(get_current_user)])
 
 logger = get_logger("kb")
 audit = get_audit_logger("kb")
@@ -56,6 +57,7 @@ def get_standard(standard_id: int, db: Session = Depends(get_db)):
 
 @router.post(
     "/standards",
+    dependencies=[Depends(require_hr)],
     response_model=ApiResponse[KbStandardOut],
     status_code=status.HTTP_201_CREATED,
     summary="新建岗位标准（草稿，需发布后才进入检索）",
@@ -72,6 +74,7 @@ def create_standard(payload: KbStandardCreate, db: Session = Depends(get_db)):
 
 @router.put(
     "/standards/{standard_id}",
+    dependencies=[Depends(require_hr)],
     response_model=ApiResponse[KbStandardOut],
     summary="更新岗位标准（已发布条目更新会自动升版并重新向量化）",
 )
@@ -87,6 +90,7 @@ def update_standard(standard_id: int, payload: KbStandardUpdate, db: Session = D
 
 @router.post(
     "/standards/{standard_id}/publish",
+    dependencies=[Depends(require_hr)],
     response_model=ApiResponse[KbStandardOut],
     summary="发布标准并写入向量索引",
 )
@@ -101,6 +105,7 @@ def publish_standard(standard_id: int, db: Session = Depends(get_db)):
 
 @router.post(
     "/standards/{standard_id}/archive",
+    dependencies=[Depends(require_hr)],
     response_model=ApiResponse[KbStandardOut],
     summary="归档标准并移除向量索引",
 )
@@ -115,6 +120,7 @@ def archive_standard(standard_id: int, db: Session = Depends(get_db)):
 
 @router.delete(
     "/standards/{standard_id}",
+    dependencies=[Depends(require_hr)],
     response_model=ApiResponse[None],
     summary="删除标准（同时移除向量索引）",
 )
@@ -142,6 +148,7 @@ def search_standards(
 
 @router.post(
     "/import/requirements",
+    dependencies=[Depends(require_hr)],
     response_model=ApiResponse[KbImportResult],
     summary="从历史职位要求项沉淀标准草稿（重名自动跳过）",
 )
@@ -153,6 +160,7 @@ def import_from_requirements(payload: KbImportRequest, db: Session = Depends(get
 
 @router.post(
     "/reindex",
+    dependencies=[Depends(require_hr)],
     response_model=ApiResponse[KbReindexResult],
     summary="全量重建标准向量索引（MySQL 为事实源，可随时重建）",
 )

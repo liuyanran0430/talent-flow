@@ -2,12 +2,13 @@
 from sqlalchemy.orm import Session
 
 from ..database import get_db
+from ..deps import get_current_user, require_hr
 from ..core.logging_config import get_audit_logger
 from ..schemas.common import ApiResponse
 from ..schemas.department import DepartmentCreate, DepartmentOut, DepartmentUpdate
 from ..services.department_service import DepartmentNotFoundError, DepartmentService
 
-router = APIRouter(prefix="/departments", tags=["departments"])
+router = APIRouter(prefix="/departments", tags=["departments"], dependencies=[Depends(get_current_user)])
 audit = get_audit_logger("department")
 
 
@@ -18,6 +19,7 @@ def list_departments(db: Session = Depends(get_db)):
 
 @router.post(
     "",
+    dependencies=[Depends(require_hr)],
     response_model=ApiResponse[DepartmentOut],
     status_code=status.HTTP_201_CREATED,
     summary="新增部门",
@@ -40,7 +42,7 @@ def get_department(dept_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "部门不存在")
 
 
-@router.put("/{dept_id}", response_model=ApiResponse[DepartmentOut], summary="修改部门")
+@router.put("/{dept_id}", response_model=ApiResponse[DepartmentOut], summary="修改部门", dependencies=[Depends(require_hr)])
 def update_department(dept_id: int, payload: DepartmentUpdate, db: Session = Depends(get_db)):
     try:
         dept = DepartmentService(db).update_department(dept_id, payload)
@@ -51,7 +53,7 @@ def update_department(dept_id: int, payload: DepartmentUpdate, db: Session = Dep
     return ApiResponse.ok(dept)
 
 
-@router.delete("/{dept_id}", response_model=ApiResponse[None], summary="删除部门")
+@router.delete("/{dept_id}", response_model=ApiResponse[None], summary="删除部门", dependencies=[Depends(require_hr)])
 def delete_department(dept_id: int, db: Session = Depends(get_db)):
     try:
         DepartmentService(db).delete_department(dept_id)

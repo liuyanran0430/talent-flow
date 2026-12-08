@@ -2,6 +2,7 @@
 // 请求失败（非 2xx / 网络错误）派发 talent:api-error 事件，由 logger 用当前 request_id 上报；
 // request_id 只有调用 LLM 的接口才有，其它请求该字段为空。
 import { SESSION_ID, getActiveRequestId } from './requestContext'
+import { clearAuth, getAuth } from './auth'
 
 export const API_BASE = 'http://localhost:8080'
 
@@ -33,6 +34,9 @@ export async function apiFetch(input, init = {}) {
   const url = typeof input === 'string' ? input : input?.url || ''
   const headers = new Headers(init.headers || {})
   headers.set('X-Session-ID', SESSION_ID)
+  // 登录令牌：登录接口自身除外
+  const token = getAuth()?.token
+  if (token && !url.includes('/auth/login')) headers.set('X-Auth-Token', token)
 
   let res
   try {
@@ -40,6 +44,12 @@ export async function apiFetch(input, init = {}) {
   } catch (e) {
     notifyApiError({ requestId, status: 0, method, url, error: String(e) })
     throw e
+  }
+  // 登录态失效：清除凭证并刷新，App 层回到登录页（登录接口的 401 除外）
+  if (res.status === 401 && !url.includes('/auth/login') && typeof window !== 'undefined') {
+    clearAuth()
+    window.location.reload()
+    throw new Error('登录已过期，请重新登录')
   }
   if (!res.ok) notifyApiError({ requestId, status: res.status, method, url })
   return res

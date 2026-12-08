@@ -3,7 +3,7 @@ from __future__ import annotations
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import joinedload
 
-from ..models import Candidate, ResumeInfo
+from ..models import Candidate, Job, ResumeInfo
 from .base import BaseRepository
 
 
@@ -19,6 +19,7 @@ class CandidateRepository(BaseRepository):
         search: str | None = None,
         status: str | None = None,
         job_id: int | None = None,
+        department_id: int | None = None,
         page: int = 1,
         page_size: int = 20,
     ) -> tuple[list[Candidate], int]:
@@ -27,7 +28,14 @@ class CandidateRepository(BaseRepository):
             stmt = stmt.where(Candidate.name.like(f"%{search}%"))
         if status and status != "all":
             stmt = stmt.where(Candidate.status == status)
-        if job_id:
+        if department_id:
+            # 面试官数据范围：候选人 → 简历 → 职位 → 部门
+            stmt = (
+                stmt.join(ResumeInfo, ResumeInfo.candidate_id == Candidate.id)
+                .join(Job, Job.id == ResumeInfo.job_id)
+                .where(Job.department_id == department_id)
+            )
+        elif job_id:
             # job_id 已迁移到简历表，需 join 过滤
             stmt = stmt.join(ResumeInfo, ResumeInfo.candidate_id == Candidate.id).where(ResumeInfo.job_id == job_id)
 

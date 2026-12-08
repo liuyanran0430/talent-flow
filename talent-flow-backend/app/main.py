@@ -1,23 +1,27 @@
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+import uuid
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import inspect, text
 
 from .core.config import settings
-from .database import init_db
+from .database import engine, init_db
 from .core.logging_config import (
     get_logger,
+    reset_request_id,
     reset_session_id,
     reset_user_id,
+    set_request_id,
     set_session_id,
     set_user_id,
     setup_logging,
 )
-from .api import candidates, departments, jobfits, jobs, kb, logs, matches, qa, requirements, resumes, tasks, templates
+from .api import auth, candidates, departments, jobfits, jobs, kb, logs, matches, qa, requirements, resumes, tasks, templates
 from .schemas.common import ApiResponse
 
 # 模块导入即初始化：uvicorn --reload 启动/热重载后自动生效，日志写入 logs/ 目录
@@ -47,6 +51,7 @@ async def lifespan(_: FastAPI):
         "应用启动 name=%s env=%s debug=%s", settings.APP_NAME, settings.APP_ENV, settings.APP_DEBUG
     )
     init_db()
+    _migrate_qa_session_owner()
     lifecycle_logger.info("数据库初始化完成")
     # 构建岗位标准 BM25 内存索引（混合检索的关键词支路）
     _init_standard_bm25()
@@ -96,6 +101,24 @@ def _init_doc_bm25() -> None:
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def _migrate_qa_session_owner() -> None:
+    """qa_sessions 增量迁移：补 user_id 列 + 历史会话归属 hr_admin（幂等，启动时执行）。
+
+    会话按用户隔离的前提是每行有归属；user_id 列晚于表结构上线，
+    故对存量表 ALTER 补列，并把 NULL 归属的历史会话统一划给 user_id=1（hr_admin）。
+    新库由 create_all 直接建全列，ALTER 分支自动跳过。
+    """
+    inspector = inspect(engine)
+    if "qa_sessions" not in inspector.get_table_names():
+        return
+    columns = [c["name"] for c in inspector.get_columns("qa_sessions")]
+    with engine.begin() as conn:
+        if "user_id" not in columns:
+            conn.execute(text("ALTER TABLE qa_sessions ADD COLUMN user_id INT NULL"))
+            conn.execute(text("CREATE INDEX ix_qa_sessions_user_id ON qa_sessions (user_id)"))
+        conn.execute(text("UPDATE qa_sessions SET user_id = 1 WHERE user_id IS NULL"))
 
 app = FastAPI(
     title=settings.APP_NAME,
@@ -150,7 +173,9 @@ def _client_ip(request: Request) -> str:
 async def context_middleware(request: Request, call_next):
     """请求上下文：记录前端会话/用户标识，供 LLM 结构化日志使用。
 
-    request_id 不由 HTTP 请求分配，只有调用 LLM 的异步任务会绑定它（等于接口返回给前端的 request_id）。
+    request_id 由中间件为每个请求生成（uuid4，与 async_tasks.request_id 同一 id 空间），
+    同步请求（如候选人确认事件）借此可追溯；异步任务接口在路由内用任务自身的
+    request_id 覆盖，保证 LLM 结构化日志仍关联 async_tasks。
     访问日志规则：CORS 预检不记录；写操作全量记录；GET 仅记录非 2xx 或慢请求（>500ms），避免轮询刷屏。
     """
     method = request.method
@@ -160,6 +185,7 @@ async def context_middleware(request: Request, call_next):
 
     session_token = set_session_id(request.headers.get("X-Session-ID"))
     user_token = set_user_id(request.headers.get("X-User-ID"))
+    request_token = set_request_id(uuid.uuid4().hex)
 
     start = time.perf_counter()
     path, client = request.url.path, _client_ip(request)
@@ -172,6 +198,7 @@ async def context_middleware(request: Request, call_next):
         )
         reset_session_id(session_token)
         reset_user_id(user_token)
+        reset_request_id(request_token)
         raise
 
     duration_ms = (time.perf_counter() - start) * 1000
@@ -184,6 +211,7 @@ async def context_middleware(request: Request, call_next):
         access_logger.error("%s %s -> %s client=%s", method, path, code, client)
     reset_session_id(session_token)
     reset_user_id(user_token)
+    reset_request_id(request_token)
     return response
 
 
@@ -204,6 +232,7 @@ def root():
     )
 
 
+app.include_router(auth.router)
 app.include_router(departments.router)
 app.include_router(jobs.router)
 app.include_router(requirements.router)

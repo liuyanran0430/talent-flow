@@ -39,11 +39,17 @@ class CandidateService:
         search: str | None = None,
         status: str | None = None,
         job_id: int | None = None,
+        department_id: int | None = None,
         page: int = 1,
         page_size: int = 20,
     ) -> tuple[list[CandidateOut], int]:
         items, total = self.repo.list(
-            search=search, status=status, job_id=job_id, page=page, page_size=page_size
+            search=search,
+            status=status,
+            job_id=job_id,
+            department_id=department_id,
+            page=page,
+            page_size=page_size,
         )
         return [CandidateOut.model_validate(c) for c in items], total
 
@@ -65,12 +71,17 @@ class CandidateService:
         self.repo.refresh(c)
         return c
 
+    # CandidateUpdate 上的「仅日志」字段：参与事件记录，不写入业务表
+    _LOG_ONLY_FIELDS = {"action", "has_review_note", "fit_changes"}
+
     def update_candidate(self, candidate_id: int, payload: CandidateUpdate) -> Candidate:
         c = self.repo.get(candidate_id)
         if not c:
             raise CandidateNotFoundError(f"candidate {candidate_id} not found")
         resume = None
         for k, v in payload.model_dump(exclude_unset=True).items():
+            if k in self._LOG_ONLY_FIELDS:
+                continue
             if k in _RESUME_FIELDS:
                 resume = resume or self._get_or_create_resume(c)
                 setattr(resume, k, v)

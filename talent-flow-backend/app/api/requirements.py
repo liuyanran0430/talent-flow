@@ -2,6 +2,8 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from ..database import get_db
+from ..deps import get_current_user, require_hr
+from ..models import User
 from ..schemas.common import ApiResponse
 from ..schemas.requirement import (
     RecalculatePayload,
@@ -27,7 +29,7 @@ from ..core.logging_config import (
 logger = get_logger("requirements")
 audit = get_audit_logger("requirement")
 
-router = APIRouter(prefix="/requirements", tags=["requirements"])
+router = APIRouter(prefix="/requirements", tags=["requirements"], dependencies=[Depends(get_current_user)])
 
 
 @router.get(
@@ -42,6 +44,7 @@ def list_items(job_id: int, db: Session = Depends(get_db)):
 
 @router.post(
     "/{job_id}/generate",
+    dependencies=[Depends(require_hr)],
     response_model=ApiResponse[dict],
     summary="基于职位JD异步调用LLM生成要求项：立即返回 request_id，前端凭该 id 轮询 GET /tasks/{request_id}",
 )
@@ -65,6 +68,7 @@ def generate_from_jd(job_id: int, background_tasks: BackgroundTasks, db: Session
 
 @router.post(
     "/{job_id}/items/batch",
+    dependencies=[Depends(require_hr)],
     response_model=ApiResponse[list[RequirementItemOut]],
     summary="批量覆盖写入要求项（AI 生成结果编辑确认后应用，整体覆盖当前职位要求）",
 )
@@ -79,6 +83,7 @@ def batch_create_items(job_id: int, payload: RequirementBatchCreate, db: Session
 
 @router.post(
     "/{job_id}/recalculate",
+    dependencies=[Depends(require_hr)],
     response_model=ApiResponse[dict],
     summary="要求配置变化后异步重算：立即返回 request_id，前端凭该 id 轮询 GET /tasks/{request_id}",
 )
@@ -87,6 +92,7 @@ def recalculate_candidates(
     background_tasks: BackgroundTasks,
     payload: RecalculatePayload | None = None,
     db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
 ):
     svc = RequirementService(db)
     try:
@@ -106,19 +112,20 @@ def recalculate_candidates(
     background_tasks.add_task(
         execute_task,
         request_id,
-        lambda: _run_recalc(job_id, params, request_id, count),
+        lambda: _run_recalc(job_id, params, request_id, count, user.id),
     )
     return ApiResponse.ok({"count": count, "request_id": request_id}, message="recalculating")
 
 
-def _run_recalc(job_id: int, params: RecalculatePayload, request_id: str, count: int) -> dict:
+def _run_recalc(job_id: int, params: RecalculatePayload, request_id: str, count: int, user_id: int | None = None) -> dict:
     """后台任务入口：重算完成后把处理人数作为结果落库。"""
-    recalc_job_candidates(job_id, params, request_id=request_id)
+    recalc_job_candidates(job_id, params, request_id=request_id, user_id=user_id)
     return {"count": count}
 
 
 @router.post(
     "/{job_id}/items",
+    dependencies=[Depends(require_hr)],
     response_model=ApiResponse[RequirementItemOut],
     status_code=status.HTTP_201_CREATED,
     summary="新增要求项",
@@ -136,6 +143,7 @@ def create_item(job_id: int, payload: RequirementItemCreate, db: Session = Depen
 
 @router.put(
     "/items/{item_id}",
+    dependencies=[Depends(require_hr)],
     response_model=ApiResponse[RequirementItemOut],
     summary="更新要求项",
 )
@@ -151,6 +159,7 @@ def update_item(item_id: int, payload: RequirementItemUpdate, db: Session = Depe
 
 @router.delete(
     "/items/{item_id}",
+    dependencies=[Depends(require_hr)],
     response_model=ApiResponse[None],
     summary="删除要求项",
 )

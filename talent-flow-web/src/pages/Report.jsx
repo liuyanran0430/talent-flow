@@ -98,14 +98,16 @@ async function fetchFitChips(candidateId, jobId) {
 }
 
 export default function Report() {
-  const { showToast } = useApp()
+  const { showToast, user } = useApp()
+  // 面试官锁定本部门：部门下拉禁用，职位只列本部门，隐藏匹配算法设置
+  const lockedDeptId = user?.role === 'interviewer' ? String(user.department_id ?? '') : null
   const [departments, setDepartments] = useState([])
   const [jobs, setJobs] = useState([])
   const [candidates, setCandidates] = useState([])
   const [scores, setScores] = useState({}) // candidate_id → score
   const [fitChips, setFitChips] = useState({}) // candidate_id → [{ label, type, suggestion }]
   const [loading, setLoading] = useState(true)
-  const [deptId, setDeptId] = useState('all')
+  const [deptId, setDeptId] = useState(lockedDeptId ?? 'all')
   const [jobId, setJobId] = useState('all')
   const [filter, setFilter] = useState('all')
   const [selectedCandidateId, setSelectedCandidateId] = useState(null) // 维度分析选中的候选人，默认列表第一个
@@ -290,7 +292,9 @@ export default function Report() {
           <select
             value={deptId}
             onChange={(e) => { setDeptId(e.target.value); setJobId('all') }}
-            className="rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm text-slate-700 w-full md:w-auto"
+            disabled={lockedDeptId != null}
+            title={lockedDeptId != null ? '面试官仅可查看本部门数据' : undefined}
+            className="rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm text-slate-700 w-full md:w-auto disabled:bg-slate-100 disabled:text-slate-400"
           >
             <option value="all">全部部门</option>
             {departments.map((d) => (
@@ -314,12 +318,14 @@ export default function Report() {
               <option key={j.id} value={j.id}>{j.name}</option>
             ))}
           </select>
-          <button
-            onClick={() => setAlgoOpen(true)}
-            className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium hover:bg-slate-50 w-full md:w-auto"
-          >
-            <Icon icon="solar:settings-outline" width={18} />匹配算法设置
-          </button>
+          {lockedDeptId == null && (
+            <button
+              onClick={() => setAlgoOpen(true)}
+              className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium hover:bg-slate-50 w-full md:w-auto"
+            >
+              <Icon icon="solar:settings-outline" width={18} />匹配算法设置
+            </button>
+          )}
         </div>
       </div>
 

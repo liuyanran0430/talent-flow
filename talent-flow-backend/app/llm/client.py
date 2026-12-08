@@ -84,3 +84,15 @@ class ModelClient:
 def get_model_client() -> ModelClient:
     """进程级单例：所有业务共享同一套 LLM 配置。"""
     return ModelClient()
+
+
+def llm_user_hint(error: BaseException) -> str | None:
+    """按错误码给出面向用户的提示；非鉴权/配额类返回 None（走业务默认降级文案）。
+
+    对照错误码处理表：401/403 配置错误快速失败，402 余额耗尽提示充值。
+    """
+    if isinstance(error, (openai.AuthenticationError, openai.PermissionDeniedError)):
+        return "模型服务配置错误（Key 无效或无权限），请联系管理员"
+    if getattr(error, "status_code", None) == 402:
+        return "模型服务余额不足，已暂停处理，请联系管理员充值"
+    return None

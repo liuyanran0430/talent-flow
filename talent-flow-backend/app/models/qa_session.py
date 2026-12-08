@@ -16,6 +16,9 @@ class QaSession(Base):
     session_id: Mapped[str] = mapped_column(
         String(64), unique=True, nullable=False, index=True, comment="前端生成的会话 id"
     )
+    user_id: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, index=True, comment="归属用户 users.id；历史数据由启动迁移归属 hr_admin"
+    )
     title: Mapped[str] = mapped_column(String(128), nullable=False, comment="会话标题，默认取首问前 20 字")
     message_count: Mapped[int] = mapped_column(Integer, default=0, comment="消息条数（含问答双方）")
     last_message_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="最近一条消息时间")

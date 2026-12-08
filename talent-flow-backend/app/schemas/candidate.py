@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
 
@@ -32,6 +32,14 @@ class CandidateUpdate(BaseModel):
     job_id: int | None = None
     experience: str | None = None
     info: str | None = None
+    # ---- 以下为「确认采纳」结构化日志专用字段，仅记录事件，不落业务库 ----
+    action: Literal["adopt", "edit_adopt", "reject"] | None = Field(
+        None, description="操作类型（仅日志）：adopt 采纳 / edit_adopt 修改后采纳 / reject 暂不处理"
+    )
+    has_review_note: bool | None = Field(None, description="是否填写了 HR 复核意见（仅日志，正文不入日志）")
+    fit_changes: list[dict[str, Any]] | None = Field(
+        None, description="匹配建议改动（仅日志）：[{fit_id, item_name, before, after}]"
+    )
 
 
 class CandidateOut(CandidateBase):

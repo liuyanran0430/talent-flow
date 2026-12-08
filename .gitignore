@@ -30,6 +30,7 @@ Thumbs.db
 # ===== Backend artifacts =====
 talent-flow-backend/logs/
 talent-flow-backend/uploads/
+talent-flow-backend/data/
 talent-flow-backend/*.db
 talent-flow-backend/*.sqlite3
 talent-flow-backend/*.sqlite

@@ -1,17 +1,23 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import Icon from '../components/Icon'
 import { logger } from '../utils/logger'
+import { clearAuth, getAuth, saveAuth } from '../utils/auth'
 
 const AppContext = createContext(null)
 
+// roles：可见角色，缺省为全员可见。面试官仅三个页面
 export const SECTIONS = [
-  { key: 'jobs', label: '职位管理', icon: 'solar:case-round-outline' },
-  { key: 'requirements', label: '职位要求配置', icon: 'solar:clipboard-list-outline' },
-  { key: 'import', label: '导入简历', icon: 'solar:upload-outline' },
-  { key: 'candidates', label: '候选人管理', icon: 'solar:document-text-outline' },
-  { key: 'report', label: '职位匹配看板', icon: 'solar:chart-square-outline' },
-  { key: 'qa', label: '招聘知识问答', icon: 'solar:question-circle-outline' },
+  { key: 'jobs', label: '职位管理', icon: 'solar:case-round-outline', roles: ['hr'] },
+  { key: 'requirements', label: '职位要求配置', icon: 'solar:clipboard-list-outline', roles: ['hr'] },
+  { key: 'import', label: '导入简历', icon: 'solar:upload-outline', roles: ['hr'] },
+  { key: 'candidates', label: '候选人管理', icon: 'solar:document-text-outline', roles: ['hr', 'interviewer'] },
+  { key: 'report', label: '职位匹配看板', icon: 'solar:chart-square-outline', roles: ['hr', 'interviewer'] },
+  { key: 'qa', label: '招聘知识问答', icon: 'solar:question-circle-outline', roles: ['hr', 'interviewer'] },
 ]
+
+export function visibleSections(role) {
+  return SECTIONS.filter((s) => !s.roles || s.roles.includes(role))
+}
 
 function Toast({ text, visible }) {
   return (
@@ -27,6 +33,7 @@ function Toast({ text, visible }) {
 }
 
 export function AppProvider({ children }) {
+  const [user, setUser] = useState(() => getAuth()?.user || null)
   const [section, setSection] = useState('jobs')
   const [selectedJob, setSelectedJob] = useState(null)
   const [toast, setToast] = useState({ visible: false, text: '' })
@@ -55,6 +62,21 @@ export function AppProvider({ children }) {
     window.__TALENT_SECTION__ = section
   }, [section])
 
+  // 登录成功：保存凭证，按角色落默认页面（面试官默认候选人管理）
+  const login = useCallback((token, nextUser) => {
+    saveAuth({ token, user: nextUser })
+    setUser(nextUser)
+    setSection(nextUser.role === 'interviewer' ? 'candidates' : 'jobs')
+    logger.info('auth', '登录成功', nextUser.username)
+  }, [])
+
+  const logout = useCallback(() => {
+    clearAuth()
+    setUser(null)
+    setSection('jobs')
+    logger.info('auth', '退出登录')
+  }, [])
+
   const navigate = useCallback((key, payload) => {
     // 页面切换记录到前端日志（仅 info，不上报），配合后端 rid 还原用户操作路径
     logger.info('nav', '进入页面', key)
@@ -77,6 +99,9 @@ export function AppProvider({ children }) {
   return (
     <AppContext.Provider
       value={{
+        user,
+        login,
+        logout,
         section,
         navigate,
         selectedJob,

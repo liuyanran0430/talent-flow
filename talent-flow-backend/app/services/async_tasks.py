@@ -11,17 +11,27 @@ import uuid
 from datetime import datetime
 from typing import Any, Callable
 
+from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
 from ..core.logging_config import get_logger, reset_request_id, set_request_id
 from ..database import SessionLocal
+from ..llm.circuit_breaker import check as breaker_check
 from ..models import AsyncTask
 
 logger = get_logger("tasks")
 
 
 def create_task(db: Session, task_type: str) -> str:
-    """创建异步任务并立即提交，返回 request_id（接口随响应返回给前端）。"""
+    """创建异步任务并立即提交，返回 request_id（接口随响应返回给前端）。
+
+    熔断期（如模型服务余额不足）拒绝入队，直接 503——避免创建必失败的任务。
+    此处抛 HTTPException 由 FastAPI 统一处理，4 个 LLM 入队点（简历解析/JD 生成/
+    要求项重算/知识问答）无需各自检查。
+    """
+    unavailable = breaker_check()
+    if unavailable:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, unavailable)
     request_id = uuid.uuid4().hex
     db.add(AsyncTask(request_id=request_id, task_type=task_type, status="pending"))
     db.commit()

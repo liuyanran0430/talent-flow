@@ -1,8 +1,9 @@
 import Icon from './Icon'
-import { SECTIONS, useApp } from '../context/AppContext'
+import { useApp, visibleSections } from '../context/AppContext'
 
 export default function Sidebar() {
-  const { section, navigate, drawerOpen, closeDrawer } = useApp()
+  const { user, section, navigate, drawerOpen, closeDrawer } = useApp()
+  const sections = visibleSections(user?.role)
 
   return (
     <>
@@ -30,7 +31,7 @@ export default function Sidebar() {
       </div>
 
       <nav className="pt-6 space-y-1 text-sm">
-        {SECTIONS.map((s) => {
+        {sections.map((s) => {
           const active = section === s.key
           return (
             <button

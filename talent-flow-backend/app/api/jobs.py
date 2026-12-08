@@ -2,12 +2,13 @@
 from sqlalchemy.orm import Session
 
 from ..database import get_db
+from ..deps import get_current_user, require_hr
 from ..core.logging_config import get_audit_logger
 from ..schemas.common import ApiResponse
 from ..schemas.job import JobCreate, JobOut, JobUpdate, JobWithStats
 from ..services.job_service import JobNotFoundError, JobService
 
-router = APIRouter(prefix="/jobs", tags=["jobs"])
+router = APIRouter(prefix="/jobs", tags=["jobs"], dependencies=[Depends(get_current_user)])
 audit = get_audit_logger("job")
 
 
@@ -30,7 +31,7 @@ def get_job(job_id: int, db: Session = Depends(get_db)):
     return ApiResponse.ok(item)
 
 
-@router.post("", response_model=ApiResponse[JobOut], status_code=status.HTTP_201_CREATED, summary="新建职位")
+@router.post("", response_model=ApiResponse[JobOut], status_code=status.HTTP_201_CREATED, summary="新建职位", dependencies=[Depends(require_hr)])
 def create_job(payload: JobCreate, db: Session = Depends(get_db)):
     job = JobService(db).create_job(payload)
     audit.info(
@@ -40,7 +41,7 @@ def create_job(payload: JobCreate, db: Session = Depends(get_db)):
     return ApiResponse.ok(JobOut.model_validate(job))
 
 
-@router.put("/{job_id}", response_model=ApiResponse[JobOut], summary="更新职位")
+@router.put("/{job_id}", response_model=ApiResponse[JobOut], summary="更新职位", dependencies=[Depends(require_hr)])
 def update_job(job_id: int, payload: JobUpdate, db: Session = Depends(get_db)):
     try:
         job = JobService(db).update_job(job_id, payload)
@@ -52,7 +53,7 @@ def update_job(job_id: int, payload: JobUpdate, db: Session = Depends(get_db)):
     return ApiResponse.ok(JobOut.model_validate(job))
 
 
-@router.delete("/{job_id}", response_model=ApiResponse[None], summary="删除职位")
+@router.delete("/{job_id}", response_model=ApiResponse[None], summary="删除职位", dependencies=[Depends(require_hr)])
 def delete_job(job_id: int, db: Session = Depends(get_db)):
     try:
         JobService(db).delete_job(job_id)

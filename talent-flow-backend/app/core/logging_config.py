@@ -233,6 +233,24 @@ def setup_logging() -> None:
     llm_logger.propagate = False
     _ensure_handlers(llm_logger, [llm_file])
 
+    # 业务事件结构化日志：events-YYYY-MM-DD.log，逐行 JSON，只落文件（如候选人采纳事件）
+    events_file = DailyFileHandler(LOG_DIR, logging.INFO, prefix="events")
+    events_file.setFormatter(logging.Formatter("%(message)s"))
+    events_logger = logging.getLogger("app.events.structured")
+    events_logger.setLevel(logging.INFO)
+    events_logger.propagate = False
+    _ensure_handlers(events_logger, [events_file])
+
+
+def write_structured_event(event: dict) -> None:
+    """写入一条业务事件结构化日志（JSON 单行）；失败不影响主流程。"""
+    try:
+        logging.getLogger("app.events.structured").info(
+            json.dumps(event, ensure_ascii=False, default=str)
+        )
+    except Exception:  # 日志异常绝不阻断业务
+        pass
+
 
 def write_llm_event(event: dict) -> None:
     """写入一条 LLM 结构化日志（JSON 单行）；失败不影响主流程。"""

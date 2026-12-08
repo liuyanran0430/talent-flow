@@ -57,6 +57,26 @@ def test_validate_keeps_risks_even_without_evidence():
     assert data["risks"] == [{"point": "缺乏团队管理经验", "evidence": ""}]
 
 
+def test_validate_clears_absence_risk_evidence():
+    """缺失类风险（简历未体现 X）不可能有原文证据：强制清空 evidence，
+    防止 LLM 挪用相邻技能经历充当证据；短板类风险 evidence 保留。"""
+    borrowed = "基于LangChain 构建RAG流水线，使用BGE-M3 作为Embedding模型"
+    result = _result(
+        advantages=[],
+        risks=[
+            AnalysisPoint(point="简历未体现 LlamaIndex 框架使用经验", evidence=borrowed),
+            AnalysisPoint(point="简历未体现 Agent 任务规划、工具调用等项目经验", evidence=borrowed),
+            AnalysisPoint(point="缺少带队经验", evidence="带过 3 人小组"),
+            AnalysisPoint(point="项目复杂度以单体应用为主", evidence="负责××管理系统的开发与维护"),
+        ],
+    )
+    data = json.loads(_validate(result, []))
+    assert data["risks"][0] == {"point": "简历未体现 LlamaIndex 框架使用经验", "evidence": ""}
+    assert data["risks"][1] == {"point": "简历未体现 Agent 任务规划、工具调用等项目经验", "evidence": ""}
+    assert data["risks"][2] == {"point": "缺少带队经验", "evidence": ""}  # 「缺少」同属缺失类
+    assert data["risks"][3]["evidence"] == "负责××管理系统的开发与维护"  # 短板类保留原文证据
+
+
 def test_validate_aligns_suggestions_with_requirement_names():
     """多余建议剔除、缺失建议补「证据不足」、顺序按输入要求项。"""
     result = _result(
@@ -127,7 +147,8 @@ def test_parse_resume_with_fake_llm_filters_weak_advantages(monkeypatch, tmp_pat
     assert out["suggestions"][1]["suggestion"] == "证据不足"
     # 只剩带真实证据的那一条优势
     assert [a["point"] for a in out["advantages"]] == ["5 年 Python 后端经验"]
-    assert out["risks"] == [{"point": "未提及管理经验", "evidence": "简历未提及"}]
+    # 缺失类风险「未提及管理经验」的挪用证据被强制清空
+    assert out["risks"] == [{"point": "未提及管理经验", "evidence": ""}]
 
 
 def test_parse_resume_retries_once_on_bad_json(monkeypatch, tmp_path):

@@ -1,11 +1,13 @@
 """前端日志上报：接收浏览器端 warn/error 日志与未捕获异常，写入服务端日志文件"""
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 
 from ..core.logging_config import get_audit_logger
+from ..database import get_db
+from ..deps import get_current_user
 from ..schemas.common import ApiResponse
 from ..schemas.log import FrontendLog
 
-router = APIRouter(prefix="/logs", tags=["logs"])
+router = APIRouter(prefix="/logs", tags=["logs"], dependencies=[Depends(get_current_user)])
 
 audit = get_audit_logger("frontend")
 

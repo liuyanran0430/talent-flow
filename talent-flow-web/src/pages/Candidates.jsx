@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import Icon from '../components/Icon'
 import Modal, { ModalHeader } from '../components/Modal'
 import { useApp } from '../context/AppContext'
@@ -47,7 +47,9 @@ async function fetchMatches(candidateId) {
 }
 
 export default function Candidates() {
-  const { navigate, showToast, setImportQueue } = useApp()
+  const { navigate, showToast, setImportQueue, user } = useApp()
+  // 面试官只读：仅查看本部门候选人，无编辑/删除/采纳操作
+  const readOnly = user?.role === 'interviewer'
   const [candidates, setCandidates] = useState([])
   const [jobs, setJobs] = useState([])
   const [scores, setScores] = useState({}) // candidate_id → score
@@ -57,6 +59,25 @@ export default function Candidates() {
   const [job, setJob] = useState('all')
   const [detail, setDetail] = useState(null) // { candidate, fits }
   const [detailLoading, setDetailLoading] = useState(false)
+  const [resumeLoading, setResumeLoading] = useState(false)
+
+  // 查看简历原文件：走鉴权接口取 blob 再打开，避免在 URL 上暴露路径（面试官仅本部门）
+  const viewResume = async (c) => {
+    if (resumeLoading) return
+    setResumeLoading(true)
+    try {
+      const res = await apiFetch(`${API_BASE}/resumes/${c.id}/file`)
+      if (!res.ok) throw new Error('简历文件不存在或无权查看')
+      const blob = await res.blob()
+      const url = URL.createObjectURL(blob)
+      window.open(url, '_blank')
+      setTimeout(() => URL.revokeObjectURL(url), 60_000)
+    } catch (e) {
+      showToast(`查看简历失败：${e.message}`, 'error')
+    } finally {
+      setResumeLoading(false)
+    }
+  }
   const [editForm, setEditForm] = useState(null)
   const [reviewNote, setReviewNote] = useState('') // HR 复核意见
   const [dirty, setDirty] = useState(false) // 有未保存修改
@@ -163,6 +184,7 @@ export default function Candidates() {
   }
 
   // 打开详情弹窗（可查看可编辑），并加载匹配建议
+  const fitsOriginalRef = useRef({}) // 打开时的匹配建议快照，供采纳事件计算 fit_diff
   const openDetail = async (c) => {
     setDetail({ candidate: c, fits: [] })
     setEditForm({
@@ -177,6 +199,7 @@ export default function Candidates() {
     setDetailLoading(true)
     try {
       const fits = await fetchJobfits(c, jobIdMap)
+      fitsOriginalRef.current = Object.fromEntries(fits.map((f) => [f.id, { name: f.name, suggestion: f.suggestion }]))
       setDetail({ candidate: c, fits })
     } catch {
       setDetail({ candidate: c, fits: [] })
@@ -235,8 +258,13 @@ export default function Candidates() {
   const handleAdopt = async (mode) => {
     const c = detail?.candidate
     if (!c) return
-    // 暂不处理：不改动后端，仅关闭弹框
+    // 暂不处理：候选人保持 review 状态，仅上报事件并关闭弹框
     if (mode === 'reject') {
+      apiFetch(`${API_BASE}/candidates/${c.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'reject', has_review_note: !!reviewNote.trim() }),
+      }).catch(() => {}) // 事件上报失败不影响交互
       setDirty(false)
       setDetail(null)
       showToast(`已暂不处理「${editForm.name.trim() || c.name || '未命名'}」，该候选人仍为待确认状态`)
@@ -247,6 +275,13 @@ export default function Candidates() {
     if (mode === 'adopt' && dirty) {
       if (!window.confirm('基础信息与匹配建议的改动不会被保存，但已填写的 HR 复核意见会一并保存。确定继续采纳吗？')) return
     }
+    // 匹配建议改动（仅修改后采纳时随确认事件上报）：在 saveFits 清除 _dirty 前计算
+    const fitChanges = (detail.fits || [])
+      .filter((f) => f._dirty)
+      .map((f) => {
+        const orig = fitsOriginalRef.current[f.id] || {}
+        return { fit_id: f.id, item_name: orig.name ?? f.name ?? null, before: orig.suggestion ?? null, after: f.suggestion }
+      })
     try {
       if (mode === 'edit_adopt') {
         // 先保存基础信息 + 复核意见
@@ -267,25 +302,31 @@ export default function Candidates() {
         // 匹配建议的本地改动随「修改后采纳」一并提交
         await saveFits()
       }
+      // 确认前先计算/更新匹配分：基础信息与匹配建议已落库，得分随本次确认写入 matches，
+      // 后端确认事件日志因此能记录到本次得分（算分失败不阻塞确认）
+      const confirmJobId = Number(editForm.job_id) || c.job_id
+      if (confirmJobId) {
+        try {
+          const saved = await upsertCandidateMatch(c.id, confirmJobId)
+          setScores((s) => ({ ...s, [c.id]: saved.score }))
+        } catch { /* 打分失败不影响确认流程 */ }
+      }
       // 确认：状态置为 finish；「采纳」模式下复核意见随本次请求一并提交（单次 PUT，避免两次请求间的覆盖）
+      // action / has_review_note / fit_changes 仅用于后端结构化日志，不落业务库
       const res = await apiFetch(`${API_BASE}/candidates/${c.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           status: 'finish',
           ...(mode === 'adopt' ? { review_note: reviewNote.trim() || null } : {}),
+          action: mode,
+          has_review_note: !!reviewNote.trim(),
+          ...(mode === 'edit_adopt' ? { fit_changes: fitChanges } : {}),
         }),
       })
       const json = await res.json()
       if (!res.ok || json.code !== 0) throw new Error(json.message || '确认失败')
       const fin = json.data
-      // 计算匹配打分与各项建议个数并落库
-      if (fin.job_id) {
-        try {
-          const saved = await upsertCandidateMatch(c.id, fin.job_id)
-          setScores((s) => ({ ...s, [c.id]: saved.score }))
-        } catch { /* 打分失败不影响确认流程 */ }
-      }
       // 同步本地列表与导入队列
       setCandidates((list) => list.map((it) => (it.id === c.id ? { ...it, ...fin } : it)))
       setImportQueue((q) => q.filter((it) => it.candidate_id !== c.id))
@@ -323,12 +364,14 @@ export default function Candidates() {
           </div>
           <p className="mt-2 text-sm text-slate-500">显示已解析的候选人，含待确认与已确认</p>
         </div>
-        <button
-          onClick={() => navigate('import')}
-          className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800"
-        >
-          <Icon icon="solar:upload-outline" width={18} />导入简历
-        </button>
+        {!readOnly && (
+          <button
+            onClick={() => navigate('import')}
+            className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800"
+          >
+            <Icon icon="solar:upload-outline" width={18} />导入简历
+          </button>
+        )}
       </div>
 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3 md:gap-5 mb-6">
@@ -444,12 +487,14 @@ export default function Candidates() {
                   </td>
                   <td className="px-6 py-4 text-right">
                     <div className="flex justify-end gap-2">
-                      {c.status === 'review' ? (
+                      {readOnly ? (
+                        <button onClick={() => openDetail(c)} className="font-medium text-slate-600 hover:text-slate-900">查看</button>
+                      ) : c.status === 'review' ? (
                         <button onClick={() => openDetail(c)} className="font-medium text-emerald-600 hover:text-emerald-900">确认</button>
                       ) : (
                         <button onClick={() => openDetail(c)} className="font-medium text-cyan-700 hover:text-cyan-900">编辑</button>
                       )}
-                      <button onClick={() => deleteCandidate(c)} className="text-rose-500 hover:text-rose-700">删除</button>
+                      {!readOnly && <button onClick={() => deleteCandidate(c)} className="text-rose-500 hover:text-rose-700">删除</button>}
                     </div>
                   </td>
                 </tr>
@@ -502,12 +547,14 @@ export default function Candidates() {
                       )}
                     </div>
                     <div className="flex gap-4 text-sm">
-                      {c.status === 'review' ? (
+                      {readOnly ? (
+                        <button onClick={() => openDetail(c)} className="font-medium text-slate-600">查看</button>
+                      ) : c.status === 'review' ? (
                         <button onClick={() => openDetail(c)} className="font-medium text-emerald-600">确认</button>
                       ) : (
                         <button onClick={() => openDetail(c)} className="font-medium text-cyan-700">编辑</button>
                       )}
-                      <button onClick={() => deleteCandidate(c)} className="font-medium text-rose-500">删除</button>
+                      {!readOnly && <button onClick={() => deleteCandidate(c)} className="font-medium text-rose-500">删除</button>}
                     </div>
                   </div>
                 </div>
@@ -561,20 +608,24 @@ export default function Candidates() {
         )}
       </div>
 
-      {/* 候选人详情/编辑弹窗（查看与修改合一） */}
+      {/* 候选人详情/编辑弹窗（查看与修改合一；面试官为只读查看） */}
       <Modal open={!!detail} onClose={discardDetail} maxWidth="max-w-2xl">
         {detail && editForm && (
           <>
-            <ModalHeader title={`${detail.candidate.name || '未命名'} · 候选人详情`} subtitle="查看解析信息，可修改后采纳或直接采纳。" onClose={discardDetail} />
+            <ModalHeader
+              title={`${detail.candidate.name || '未命名'} · 候选人详情`}
+              subtitle={readOnly ? '只读查看，如需修改请联系 HR。' : '查看解析信息，可修改后采纳或直接采纳。'}
+              onClose={discardDetail}
+            />
             <div className="flex-1 p-4 md:p-6 overflow-y-auto">
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-5">
                 <label className="text-sm font-medium text-slate-700">
                   候选人姓名
-                  <input value={editForm.name} onChange={(e) => setField('name', e.target.value)} className="mt-2 w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-cyan-500" />
+                  <input value={editForm.name} onChange={(e) => setField('name', e.target.value)} disabled={readOnly} className="mt-2 w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-cyan-500 disabled:bg-slate-50 disabled:text-slate-500" />
                 </label>
                 <label className="text-sm font-medium text-slate-700">
                   意向职位
-                  <select value={editForm.job_id} onChange={(e) => setField('job_id', e.target.value)} className="mt-2 w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-cyan-500">
+                  <select value={editForm.job_id} onChange={(e) => setField('job_id', e.target.value)} disabled={readOnly} className="mt-2 w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-cyan-500 disabled:bg-slate-50 disabled:text-slate-500">
                     <option value="">未指定</option>
                     {jobs.map((j) => (
                       <option key={j.id} value={j.id}>{j.dept_label ? `${j.dept_label}-${j.name}` : j.name}</option>
@@ -583,22 +634,22 @@ export default function Candidates() {
                 </label>
                 <label className="text-sm font-medium text-slate-700">
                   联系电话
-                  <input value={editForm.phone} onChange={(e) => setField('phone', e.target.value)} className="mt-2 w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-cyan-500" />
+                  <input value={editForm.phone} onChange={(e) => setField('phone', e.target.value)} disabled={readOnly} className="mt-2 w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-cyan-500 disabled:bg-slate-50 disabled:text-slate-500" />
                 </label>
                 <label className="text-sm font-medium text-slate-700">
                   邮箱地址
-                  <input value={editForm.email} onChange={(e) => setField('email', e.target.value)} className="mt-2 w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-cyan-500" />
+                  <input value={editForm.email} onChange={(e) => setField('email', e.target.value)} disabled={readOnly} className="mt-2 w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-cyan-500 disabled:bg-slate-50 disabled:text-slate-500" />
                 </label>
                 <label className="text-sm font-medium text-slate-700">
                   工作年限
-                  <input value={editForm.experience} onChange={(e) => setField('experience', e.target.value)} placeholder="如 5 年" className="mt-2 w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-cyan-500" />
+                  <input value={editForm.experience} onChange={(e) => setField('experience', e.target.value)} placeholder="如 5 年" disabled={readOnly} className="mt-2 w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-cyan-500 disabled:bg-slate-50 disabled:text-slate-500" />
                 </label>
               </div>
 
               <div className="mt-5">
                 <JobfitTable
                   fits={detail.fits}
-                  onChangeSuggestion={(fitId, v) => setFitField(fitId, 'suggestion', v)}
+                  onChangeSuggestion={readOnly ? undefined : (fitId, v) => setFitField(fitId, 'suggestion', v)}
                   loading={detailLoading}
                   dense
                 />
@@ -616,39 +667,60 @@ export default function Candidates() {
                     value={reviewNote}
                     onChange={(e) => { setReviewNote(e.target.value); setDirty(true) }}
                     rows={2}
+                    disabled={readOnly}
                     placeholder="可填写面试安排、跟进要点、薪资预期等备注…"
-                    className="mt-2 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-cyan-500 resize-none"
+                    className="mt-2 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-cyan-500 resize-none disabled:bg-slate-50 disabled:text-slate-500"
                   />
                 </label>
               </div>
             </div>
             <div className="flex items-center justify-end gap-3 rounded-b-2xl bg-slate-50 px-6 py-4">
-              {!editValid && (
-                <span className="mr-auto text-xs text-amber-600">基础信息存在空白，补全后方可采纳</span>
+              <button
+                onClick={() => viewResume(detail.candidate)}
+                disabled={resumeLoading}
+                className={`mr-auto inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-600 hover:bg-slate-100 ${resumeLoading ? 'opacity-50 cursor-wait' : ''}`}
+              >
+                <Icon icon="solar:document-text-outline" width={18} />
+                {resumeLoading ? '加载中…' : '查看简历'}
+              </button>
+              {readOnly ? (
+                <button
+                  onClick={discardDetail}
+                  className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-600 hover:bg-slate-100"
+                >
+                  <Icon icon="solar:close-circle-outline" width={18} />
+                  关闭
+                </button>
+              ) : (
+                <>
+                  {!editValid && (
+                    <span className="mr-auto text-xs text-amber-600">基础信息存在空白，补全后方可采纳</span>
+                  )}
+                  <button
+                    onClick={() => handleAdopt('reject')}
+                    className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-600 hover:bg-slate-100"
+                  >
+                    <Icon icon="solar:clock-circle-outline" width={18} />
+                    暂不处理
+                  </button>
+                  <button
+                    onClick={() => handleAdopt('edit_adopt')}
+                    disabled={!dirty || !editValid}
+                    className={`inline-flex items-center gap-2 rounded-lg border border-cyan-200 bg-white px-4 py-2.5 text-sm font-medium text-cyan-700 hover:bg-cyan-50 ${!dirty || !editValid ? 'opacity-50 cursor-not-allowed' : ''}`}
+                  >
+                    <Icon icon="solar:pen-outline" width={18} />
+                    修改后采纳
+                  </button>
+                  <button
+                    onClick={() => handleAdopt('adopt')}
+                    disabled={!editValid}
+                    className={`inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 ${!editValid ? 'opacity-50 cursor-not-allowed' : ''}`}
+                  >
+                    <Icon icon="solar:check-circle-outline" width={18} />
+                    采纳
+                  </button>
+                </>
               )}
-              <button
-                onClick={() => handleAdopt('reject')}
-                className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-600 hover:bg-slate-100"
-              >
-                <Icon icon="solar:clock-circle-outline" width={18} />
-                暂不处理
-              </button>
-              <button
-                onClick={() => handleAdopt('edit_adopt')}
-                disabled={!dirty || !editValid}
-                className={`inline-flex items-center gap-2 rounded-lg border border-cyan-200 bg-white px-4 py-2.5 text-sm font-medium text-cyan-700 hover:bg-cyan-50 ${!dirty || !editValid ? 'opacity-50 cursor-not-allowed' : ''}`}
-              >
-                <Icon icon="solar:pen-outline" width={18} />
-                修改后采纳
-              </button>
-              <button
-                onClick={() => handleAdopt('adopt')}
-                disabled={!editValid}
-                className={`inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 ${!editValid ? 'opacity-50 cursor-not-allowed' : ''}`}
-              >
-                <Icon icon="solar:check-circle-outline" width={18} />
-                采纳
-              </button>
             </div>
           </>
         )}

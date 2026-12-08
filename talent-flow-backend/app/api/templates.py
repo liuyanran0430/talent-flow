@@ -2,6 +2,7 @@
 from sqlalchemy.orm import Session
 
 from ..database import get_db
+from ..deps import get_current_user, require_hr
 from ..core.logging_config import get_audit_logger
 from ..schemas.common import ApiResponse
 from ..schemas.template import (
@@ -19,12 +20,12 @@ from ..services.template_service import (
     TemplateService,
 )
 
-router = APIRouter(prefix="/templates", tags=["templates"])
+router = APIRouter(prefix="/templates", tags=["templates"], dependencies=[Depends(get_current_user)])
 audit = get_audit_logger("template")
 
 
 # 注意：把 /items/{item_id} 类路由声明在 /{template_id} 之前，避免路径歧义
-@router.put("/items/{item_id}", response_model=ApiResponse[TemplateItemOut], summary="更新模板要求项")
+@router.put("/items/{item_id}", response_model=ApiResponse[TemplateItemOut], summary="更新模板要求项", dependencies=[Depends(require_hr)])
 def update_item(item_id: int, payload: TemplateItemUpdate, db: Session = Depends(get_db)):
     try:
         item = TemplateService(db).update_item(item_id, payload)
@@ -33,7 +34,7 @@ def update_item(item_id: int, payload: TemplateItemUpdate, db: Session = Depends
     return ApiResponse.ok(item)
 
 
-@router.delete("/items/{item_id}", response_model=ApiResponse[None], summary="删除模板要求项")
+@router.delete("/items/{item_id}", response_model=ApiResponse[None], summary="删除模板要求项", dependencies=[Depends(require_hr)])
 def delete_item(item_id: int, db: Session = Depends(get_db)):
     try:
         TemplateService(db).delete_item(item_id)
@@ -49,6 +50,7 @@ def list_templates(db: Session = Depends(get_db)):
 
 @router.post(
     "",
+    dependencies=[Depends(require_hr)],
     response_model=ApiResponse[RequirementTemplateOut],
     status_code=status.HTTP_201_CREATED,
     summary="新建模板（可带要求项一起创建）",
@@ -72,7 +74,7 @@ def get_template(template_id: int, db: Session = Depends(get_db)):
     return ApiResponse.ok(item)
 
 
-@router.put("/{template_id}", response_model=ApiResponse[RequirementTemplateOut], summary="更新模板基础信息")
+@router.put("/{template_id}", response_model=ApiResponse[RequirementTemplateOut], summary="更新模板基础信息", dependencies=[Depends(require_hr)])
 def update_template(template_id: int, payload: RequirementTemplateUpdate, db: Session = Depends(get_db)):
     try:
         item = TemplateService(db).update(template_id, payload)
@@ -81,7 +83,7 @@ def update_template(template_id: int, payload: RequirementTemplateUpdate, db: Se
     return ApiResponse.ok(item)
 
 
-@router.delete("/{template_id}", response_model=ApiResponse[None], summary="删除模板")
+@router.delete("/{template_id}", response_model=ApiResponse[None], summary="删除模板", dependencies=[Depends(require_hr)])
 def delete_template(template_id: int, db: Session = Depends(get_db)):
     try:
         TemplateService(db).delete(template_id)
@@ -94,6 +96,7 @@ def delete_template(template_id: int, db: Session = Depends(get_db)):
 
 @router.post(
     "/{template_id}/apply",
+    dependencies=[Depends(require_hr)],
     response_model=ApiResponse[dict],
     summary="应用模板到职位（把模板项复制为该职位的要求项，usage_count +1）",
 )
@@ -112,6 +115,7 @@ def apply_template(template_id: int, payload: ApplyTemplateRequest, db: Session 
 
 @router.post(
     "/{template_id}/items",
+    dependencies=[Depends(require_hr)],
     response_model=ApiResponse[TemplateItemOut],
     status_code=status.HTTP_201_CREATED,
     summary="新增模板要求项",

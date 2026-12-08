@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field
 
 from ..core.config import settings
 from ..core.logging_config import get_logger, reset_prompt_version, set_prompt_version
+from ..core.pii import extract_contacts, mask_pii, restore_pii_in_json
 from ..llm import get_model_client
 from ..llm.parse_retry import invoke_with_parse_retry
 
@@ -44,11 +45,13 @@ MAX_REQUIREMENTS_CHARS = 4000
 
 # ---------- 输出 Schema（输出校验依据） ----------
 class BasicInfo(BaseModel):
-    """候选人基本信息"""
+    """候选人基本信息
+
+    电话与邮箱不由 LLM 提取（隐私最小化 + 避免编造），由 parse_resume 用正则
+    从原文直接提取后回填，因此 Schema 中不包含这两个字段。
+    """
 
     name: str | None = Field(None, description="姓名；未识别到则为 null")
-    phone: str | None = Field(None, description="联系电话；未识别到则为 null")
-    email: str | None = Field(None, description="邮箱地址；未识别到则为 null")
     experience: str | None = Field(None, description="工作年限，如「5-10年」；未识别到则为 null")
 
 
@@ -153,8 +156,8 @@ def extract_text(path: str) -> str:
 
 # ---------- 步骤 1：预处理 ----------
 def preprocess(payload: dict) -> dict:
-    """读取简历文本 + 格式化要求项列表"""
-    text = extract_text(payload["resume_path"])
+    """格式化简历文本与要求项列表（文本可能已由 parse_resume 预提取并脱敏）"""
+    text = payload.get("resume_text") or extract_text(payload["resume_path"])
     if not text:
         raise ValueError("未能从简历中提取到文本内容")
 
@@ -185,20 +188,24 @@ def preprocess(payload: dict) -> dict:
 parser = PydanticOutputParser(pydantic_object=ResumeParseResult)
 
 system_prompt = """你是一名资深简历解析专家。基于用户提供的简历文本，完成四项任务：
-一、提取候选人基本信息：姓名、联系电话、邮箱地址、工作年限
+一、提取候选人基本信息：姓名、工作年限（联系电话与邮箱由系统自动提取，无需输出）
 二、按给定的职位要求项列表（含判定标准），逐项判断候选人匹配情况
 三、列出候选人优势（advantages）：从简历中提炼与岗位要求匹配最突出的 1-5 点。每点必须附 evidence，直接引用简历原文的关键内容，不得编造。如果简历中找不到足够证据支撑某一优势，宁可少写也不要硬凑
-四、列出需关注的风险（risks）：候选人经验不足、技能缺失或明显短板 0-5 点。每点也必须附 evidence；若简历中无明显风险则返回空数组
+四、列出需关注的风险（risks）：候选人经验不足、技能缺失或明显短板 0-5 点。风险分两类，evidence 规则不同：
+  - 短板类风险：简历中有内容能直接佐证的不足（如某段经历暴露的短板），evidence 必须直接引用简历原文
+  - 缺失类风险（简历未体现某技能/经验）：简历中不存在相关内容，天生没有原文可引用，evidence 必须填空字符串 ""，严禁用简历中任何其他内容（如相邻的、相似的技术栈经历）充当证据
+  若简历中无明显风险则返回空数组
 
 硬性规则：
+0. 简历文本中的电话号码、邮箱、身份证号已脱敏为 [PHONE_1]、[EMAIL_1]、[ID_1] 形式的占位符：引用原文（evidence）时原样保留占位符，严禁自行猜测或还原真实值；不要尝试提取或输出电话、邮箱
 1. 基本信息必须来自简历原文，未识别到的字段填 null，严禁编造
 2. 匹配建议只能是：满足/不满足/证据不足
    - 满足：简历中有明确证据支持该要求项
    - 不满足：简历中有明确证据表明候选人不具备该要求项（如明确写着「未使用过」「无相关经验」，或工作经历方向明显不符）
    - 证据不足：简历中没有提及该要求项相关内容，或现有信息不足以判断。简历未提及某项要求时，一律判为「证据不足」，不得判为「不满足」
-3. 匹配依据、优势/风险的 evidence 必须直接引用简历原文；没有依据时填空字符串或直接省略该条目。判为「不满足」时，evidence 必须是能证明候选人不具备该项的原文，找不到此类原文就必须改判「证据不足」
+3. 匹配依据、优势/短板类风险的 evidence 必须直接引用简历原文；没有依据时填空字符串或直接省略该条目。判为「不满足」时，evidence 必须是能证明候选人不具备该项的原文，找不到此类原文就必须改判「证据不足」
 4. 优势（advantages）没有证据的条目不得出现，evidence 为空或太短（少于 6 字）的优势必须直接省略，不能返回
-5. 风险（risks）可以在 evidence 较弱时保留，但仍需尽力引用原文
+5. 缺失类风险（「简历未体现 X」「缺少 X」）evidence 必须为空字符串；短板类风险 evidence 较弱时可以保留条目，但不得虚构或挪用无关原文
 6. 逐项输出所有要求项，name 与输入保持完全一致，不要遗漏、不要新增
 7. 严格按指定 JSON 格式输出，不要附加任何额外说明
 
@@ -223,13 +230,20 @@ _ADVANTAGE_MIN_EVIDENCE_CHARS = 6
 # 「不满足」必须有能证明不具备该项的原文；证据缺失或过短说明简历未提及，统一改判「证据不足」
 _NEGATIVE_MIN_EVIDENCE_CHARS = 6
 
+# 缺失类风险模式：结论是"简历中不存在相关内容"，不可能有原文证据，
+# 命中即强制清空 evidence，防止 LLM 挪用相邻技能经历充当证据
+_ABSENCE_RISK_PATTERN = re.compile(
+    r"未体现|未提及|未见|未发现|未涉及|缺少|缺乏|没有.{0,8}(经验|经历|背景|基础|使用|项目)"
+)
+
 
 def _validate(result: ResumeParseResult, requirement_names: List[str]) -> str:
     """业务层额外校验：
     1. 建议项与输入要求项一一对齐（缺失补齐，多余剔除）
     2. 无证据的「不满足」改判「证据不足」：简历未提及不能等同于候选人确实不具备
     3. 优势强制证据过滤：evidence 为空或太短的优势必须移除，返回空数组而非保留无证据条目
-    4. 风险 evidence 为空的条目保留（提醒 HR 核实），但空数组可接受
+    4. 风险保留但分型处理：缺失类风险（「简历未体现 X」）强制清空 evidence；
+       短板类风险保留原 evidence 供 HR 核实
     """
     # ---- 建议项对齐 ----
     by_name = {s.name: s for s in result.suggestions}
@@ -260,8 +274,17 @@ def _validate(result: ResumeParseResult, requirement_names: List[str]) -> str:
         if a.evidence and len(a.evidence.strip()) >= _ADVANTAGE_MIN_EVIDENCE_CHARS and a.point.strip()
     ]
 
-    # ---- 风险：evidence 为空的条目保留但 point 必须非空 ----
-    result.risks = [r for r in (result.risks or []) if r.point.strip()]
+    # ---- 风险分型处理 ----
+    # 缺失类风险（简历未体现 X）evidence 强制清空；其余风险保留 evidence 但 point 必须非空
+    cleaned_risks: List[AnalysisPoint] = []
+    for r in (result.risks or []):
+        if not r.point.strip():
+            continue
+        if _ABSENCE_RISK_PATTERN.search(r.point):
+            cleaned_risks.append(AnalysisPoint(point=r.point.strip(), evidence=""))
+        else:
+            cleaned_risks.append(r)
+    result.risks = cleaned_risks
 
     return json.dumps(result.model_dump(), ensure_ascii=False)
 
@@ -294,15 +317,35 @@ def parse_resume(resume_path: str, requirements: list) -> str:
         (r.get("name") if isinstance(r, dict) else getattr(r, "name", "")) or ""
         for r in requirements
     ]
+    # 隐私最小化：先提取文本并脱敏（电话/邮箱/身份证号 → 占位符），真实 PII 不出本进程
+    text = extract_text(resume_path)
+    if not text:
+        raise ValueError("未能从简历中提取到文本内容")
+    # 联系电话/邮箱由代码从原文直接提取，不经 LLM（避免编造，也避免真实值进入模型请求）
+    contacts = extract_contacts(text)
+    masked_text, pii_mapping = mask_pii(text)
     # 标记本次使用的提示词版本，写入 LLM 结构化日志，便于定位「当时用的是哪一版」
-    prompt_token = set_prompt_version("resume_parse/v1")
+    prompt_token = set_prompt_version("resume_parse/v4")
     try:
-        return invoke_with_parse_retry(
+        raw = invoke_with_parse_retry(
             build_chain(requirement_names),
-            {"resume_path": resume_path, "requirements": requirements},
+            {
+                "resume_path": resume_path,
+                "resume_text": masked_text[:MAX_RESUME_CHARS],
+                "requirements": requirements,
+            },
             logger=logger,
             tag="简历解析",
         )
+        # 模型返回后按 mapping 全量还原占位符（evidence 引用），再回填代码提取的联系方式
+        data = json.loads(restore_pii_in_json(raw, pii_mapping))
+        basic = data.get("basic") or {}
+        if contacts.get("phone"):
+            basic["phone"] = contacts["phone"]
+        if contacts.get("email"):
+            basic["email"] = contacts["email"]
+        data["basic"] = basic
+        return json.dumps(data, ensure_ascii=False)
     finally:
         reset_prompt_version(prompt_token)
 

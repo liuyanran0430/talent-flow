@@ -11,6 +11,7 @@ from .qa_session import QaMessage, QaSession
 from .requirement import RequirementItem
 from .resume import ResumeInfo
 from .template import RequirementTemplate, TemplateItem
+from .user import User
 
 __all__ = [
     "AsyncTask",
@@ -29,4 +30,5 @@ __all__ = [
     "KbSegment",
     "QaSession",
     "QaMessage",
+    "User",
 ]

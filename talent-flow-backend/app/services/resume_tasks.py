@@ -7,15 +7,19 @@
 import json
 import threading
 import uuid
+from datetime import datetime
 
 from ..database import SessionLocal
+from ..llm.client import llm_user_hint
 from ..core.logging_config import (
     get_audit_logger,
     get_logger,
+    get_user_id,
     reset_request_id,
     reset_retrieval_ids,
     set_request_id,
     set_retrieval_ids,
+    write_structured_event,
 )
 from ..repositories import (
     CandidateRepository,
@@ -129,11 +133,13 @@ def run_parse(
     candidate_id: int,
     preserve_status: bool = False,
     request_id: str | None = None,
+    user_id: int | None = None,
 ) -> bool:
     """后台解析任务：调用 LLM 解析简历，写回基本信息并生成职位匹配建议（jobfits）。
 
     :param preserve_status: 要求配置变化触发的重算场景下保持原状态（finish 不降级回 review）
     :param request_id: 接口返回给前端的异步任务 id，日志与 LLM 结构化记录沿用该 id
+    :param user_id: 触发解析的当前用户 users.id（由接口显式传入；后台线程上下文副本不可靠）
     :return: 解析是否成功；失败时已把候选人置为 review 等待人工复核
     :raises ParseAlreadyRunningError: 同一候选人已有解析在执行，本次触发被去重跳过
     """
@@ -178,17 +184,60 @@ def run_parse(
             finally:
                 reset_retrieval_ids(retrieval_token)
         except Exception as e:
+            hint = llm_user_hint(e)
             logger.exception("简历解析失败 candidate_id=%s: %s", candidate_id, e)
-            audit.error(
-                "简历解析失败 candidate_id=%s job_id=%s error=%s",
-                candidate_id, job_id, e,
-            )
+            if hint:
+                audit.error(
+                    "简历解析失败（模型服务异常）candidate_id=%s 提示=%s error=%s",
+                    candidate_id, hint, e,
+                )
+                # 401/402/403 鉴权/配额类错误：写 events JSON 结构化记录（错误码/错误信息/时间/用户/候选人）
+                write_structured_event(
+                    {
+                        "event": "llm_auth_quota_error",
+                        "ts": datetime.now().isoformat(timespec="milliseconds"),
+                        "request_id": request_id,
+                        "user_id": user_id if user_id is not None else get_user_id(),
+                        "data": {
+                            "error_code": getattr(e, "status_code", None),
+                            "error_message": str(e)[:500],
+                            "candidate_id": candidate_id,
+                        },
+                    }
+                )
+            else:
+                audit.error(
+                    "简历解析失败 candidate_id=%s job_id=%s error=%s",
+                    candidate_id, job_id, e,
+                )
             if preserve_status and prev_status == "finish":
                 cand.status = "finish"
                 resume.info = "简历重新解析失败，保留原匹配建议"
             else:
                 cand.status = "review"
-                resume.info = "简历解析失败，请手动补全信息"
+                # 401/402/403（鉴权/配额类）：按岗位要求项生成默认建议（证据不足），
+                # 匹配建议栏照常展示要求项，HR 可人工标注 满足/不满足/证据不足
+                seeded = False
+                if hint and not fit_repo.list_by_candidate(cand.id):
+                    for r in reqs:
+                        fit_repo.add(
+                            JobFit(
+                                candidate_id=cand.id,
+                                requirement_item_id=r.id,
+                                suggestion="证据不足",
+                                evidence="",
+                            )
+                        )
+                    seeded = True
+                    audit.info(
+                        "简历解析失败降级 candidate_id=%s job_id=%s 已按要求项生成待人工标注建议=%s",
+                        candidate_id, job_id, len(reqs),
+                    )
+                resume.info = (
+                    f"{hint}，已按岗位要求项生成待人工标注的匹配建议"
+                    if seeded
+                    else (hint or "简历解析失败，请手动补全信息")
+                )
             cand_repo.commit()
             return False
 

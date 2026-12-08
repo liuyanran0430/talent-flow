@@ -18,6 +18,7 @@ import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import event  # noqa: E402
 
+from app.core.security import hash_password  # noqa: E402  便捷导出给测试造用户
 from app.database import Base, SessionLocal, engine, get_db  # noqa: E402
 from app.main import app  # noqa: E402
 
@@ -79,6 +80,28 @@ def _clean_tables():
 
 
 @pytest.fixture()
+def make_user():
+    """造用户工厂：make_user(username=..., role=..., department_id=...)，密码默认 pw123456。"""
+    from app.models import User
+
+    def _make(username="hr_admin", password="pw123456", name="测试用户", role="hr", department_id=None):
+        with SessionLocal() as session:
+            user = User(
+                username=username,
+                password_hash=hash_password(password),
+                name=name,
+                role=role,
+                department_id=department_id,
+            )
+            session.add(user)
+            session.commit()
+            session.refresh(user)
+            return user.id
+
+    return _make
+
+
+@pytest.fixture()
 def db():
     session = SessionLocal()
     try:
@@ -88,12 +111,34 @@ def db():
 
 
 @pytest.fixture()
-def client(db):
+def client(db, make_user):
+    """已登录 HR 的测试客户端：既有接口用例默认以 HR 身份访问。"""
+
     def _override_get_db():
         try:
             yield db
         finally:
             pass  # 生命周期由 db fixture 管理
+
+    app.dependency_overrides[get_db] = _override_get_db
+    make_user(username="hr_admin", role="hr")
+    with TestClient(app) as c:
+        resp = c.post("/auth/login", json={"username": "hr_admin", "password": "pw123456"})
+        token = resp.json()["data"]["token"]
+        c.headers.update({"X-Auth-Token": token})
+        yield c
+    app.dependency_overrides.clear()
+
+
+@pytest.fixture()
+def unauth_client(db):
+    """未登录客户端：用于 401 鉴权用例。"""
+
+    def _override_get_db():
+        try:
+            yield db
+        finally:
+            pass
 
     app.dependency_overrides[get_db] = _override_get_db
     with TestClient(app) as c:

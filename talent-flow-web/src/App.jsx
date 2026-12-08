@@ -8,10 +8,13 @@ import ImportResume from './pages/ImportResume'
 import Candidates from './pages/Candidates'
 import Report from './pages/Report'
 import KnowledgeQA from './pages/KnowledgeQA'
+import Login from './pages/Login'
 
 function Pages() {
-  const { section } = useApp()
-  switch (section) {
+  const { user, section } = useApp()
+  // 面试官不可见页面兜底：直接访问时落回候选人管理
+  const allowed = user?.role === 'interviewer' && !['candidates', 'report', 'qa'].includes(section)
+  switch (allowed ? 'candidates' : section) {
     case 'jobs':
       return <Jobs />
     case 'requirements':
@@ -30,6 +33,9 @@ function Pages() {
 }
 
 function Shell() {
+  const { user } = useApp()
+  // 未登录只渲染登录页，不加载任何业务数据
+  if (!user) return <Login />
   return (
     <div className="min-h-screen flex">
       <Sidebar />

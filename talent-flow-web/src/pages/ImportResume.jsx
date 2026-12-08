@@ -135,6 +135,9 @@ export default function ImportResume() {
     setReviewNote(c.review_note || '')
   }
 
+  // 匹配建议打开时的原始快照，供「修改后采纳」事件计算 fit_diff
+  const fitsOriginalRef = useRef({})
+
   // 加载候选人的职位匹配建议（jobfits），按所属职位要求项补齐名称
   const loadJobfits = async (candidate) => {
     if (!candidate?.id) { setMatchRows([]); return }
@@ -153,6 +156,7 @@ export default function ImportResume() {
         name: reqMap.get(f.requirement_item_id) || '未知要求项',
       }))
       setMatchRows(rows)
+      fitsOriginalRef.current = Object.fromEntries(rows.map((r) => [r.id, { name: r.name, suggestion: r.suggestion }]))
     } catch {
       setMatchRows([])
     }
@@ -369,24 +373,35 @@ export default function ImportResume() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // 确认：候选人状态 review→finish，计算匹配打分存 matches 表，该项从导入队列移除
+  // 确认核心：队列快捷「确认」与预览弹窗「采纳 / 修改后采纳」共用同一逻辑——
+  // 算分提前（确认事件日志才能记录本次得分）→ 状态置 finish → 事件字段随请求上报。
+  // action / has_review_note / fit_changes 仅用于后端结构化日志，不落业务库
+  const finalizeCandidate = async ({ candidateId, jobId, mode = 'adopt', hasReviewNote = false, reviewNoteValue = null, fitChanges = [] }) => {
+    if (jobId) {
+      try { await upsertCandidateMatch(candidateId, jobId) } catch { /* 打分失败不阻塞确认 */ }
+    }
+    const res = await apiFetch(`${API_BASE}/candidates/${candidateId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        status: 'finish',
+        ...(mode === 'adopt' ? { review_note: reviewNoteValue } : {}),
+        action: mode,
+        has_review_note: hasReviewNote,
+        ...(fitChanges.length ? { fit_changes: fitChanges } : {}),
+      }),
+    })
+    const json = await res.json()
+    if (!res.ok || json.code !== 0) throw new Error(json.message || '确认失败')
+    return json.data
+  }
+
+  // 确认：与「采纳」同一逻辑（算分提前 + 确认事件日志），该项从导入队列移除
   const confirmCandidate = async (f) => {
     if (!f.candidate_id) return
     try {
-      const res = await apiFetch(`${API_BASE}/candidates/${f.candidate_id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: 'finish' }),
-      })
-      const json = await res.json()
-      if (!res.ok || json.code !== 0) throw new Error(json.message || '确认失败')
-      // 计算匹配打分与各项建议个数并落库
       const jobId = f.candidate?.job_id || selected?.job_id
-      if (jobId) {
-        try {
-          await upsertCandidateMatch(f.candidate_id, jobId)
-        } catch { /* 打分失败不影响确认流程 */ }
-      }
+      await finalizeCandidate({ candidateId: f.candidate_id, jobId })
       setQueue((q) => q.filter((it) => it.candidate_id !== f.candidate_id))
       // 若移除的是当前选中项，关闭预览
       if (selected && selected.id === f.candidate_id) {
@@ -450,6 +465,16 @@ export default function ImportResume() {
     if (mode === 'adopt' && dirty) {
       if (!window.confirm('基础信息与匹配建议的改动不会被保存，但已填写的 HR 复核意见会一并保存。确定继续采纳吗？')) return
     }
+    // 匹配建议改动（仅修改后采纳时随确认事件上报）：在保存清脏前与原始快照对比
+    const fitChanges = mode === 'edit_adopt'
+      ? matchRows
+          .map((f) => {
+            const orig = fitsOriginalRef.current[f.id] || {}
+            if ((orig.suggestion ?? null) === (f.suggestion ?? null)) return null
+            return { fit_id: f.id, item_name: orig.name ?? f.name ?? null, before: orig.suggestion ?? null, after: f.suggestion }
+          })
+          .filter(Boolean)
+      : []
     // 修改后采纳：先把表单字段保存回后端
     if (mode === 'edit_adopt') {
       if (!valid) { showToast('请先补全并校验候选人信息'); return }
@@ -474,22 +499,16 @@ export default function ImportResume() {
         return
       }
     }
-    // 确认：状态置为 finish；「采纳」模式下复核意见随本次请求一并提交（单次 PUT，避免两次请求间的覆盖）
+    // 确认：与队列快捷确认同一核心逻辑（算分提前 + 确认事件日志）
     try {
-      const res = await apiFetch(`${API_BASE}/candidates/${selected.id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          status: 'finish',
-          ...(mode === 'adopt' ? { review_note: reviewNote.trim() || null } : {}),
-        }),
+      await finalizeCandidate({
+        candidateId: selected.id,
+        jobId: selected.job_id,
+        mode,
+        hasReviewNote: !!reviewNote.trim(),
+        reviewNoteValue: mode === 'adopt' ? (reviewNote.trim() || null) : null,
+        fitChanges,
       })
-      const json = await res.json()
-      if (!res.ok || json.code !== 0) throw new Error(json.message || '确认失败')
-      // 计算匹配打分
-      if (selected.job_id) {
-        try { await upsertCandidateMatch(selected.id, selected.job_id) } catch { /* 打分失败不阻塞 */ }
-      }
       const cid = selected.id
       const cname = name.trim() || selected.name
       setQueue((q) => q.filter((it) => it.candidate_id !== cid))

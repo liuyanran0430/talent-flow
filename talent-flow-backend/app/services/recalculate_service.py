@@ -34,6 +34,7 @@ def recalc_job_candidates(
     job_id: int,
     params: RecalculatePayload,
     request_id: str | None = None,
+    user_id: int | None = None,
 ) -> None:
     """后台任务：串行重新解析该职位下已解析候选人（重建 jobfits），随后重算得分并写入 matches。"""
     request_id = request_id or uuid.uuid4().hex[:8]
@@ -56,7 +57,7 @@ def recalc_job_candidates(
         parse_skipped = 0
         for cid in cand_ids:
             try:
-                run_parse(cid, preserve_status=True, request_id=get_request_id())
+                run_parse(cid, preserve_status=True, request_id=get_request_id(), user_id=user_id)
             except ParseAlreadyRunningError:
                 # 该候选人正在解析（用户手动触发或上一轮重算），本轮跳过，不算失败
                 parse_skipped += 1
