@@ -6,6 +6,7 @@
 import json
 import re
 import time
+from collections.abc import Iterator
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from sqlalchemy.orm import Session
@@ -378,6 +379,76 @@ def _answer_from_evidence(
     }
 
 
+def _route(db, question, *, pending_intent, history) -> dict:
+    """分类 → 路由 → 检索（同步问答与流式问答共用）。
+
+    :return: {"early": 固定结果 dict}（无需生成，直接返回）
+             或 {"category", "evidence", "job", "tool_calls"}（走证据生成）
+    """
+    category = classify_question(question, pending_intent=pending_intent, history=history)
+    # 问题明显在问某个岗位或某项能力的标准，但分类器判为模糊时，交给岗位分支处理
+    if category == AMBIGUOUS and (has_job_target_hint(question) or has_standard_hint(question)):
+        category = JOB_ABILITY
+    if category == OUT_OF_SCOPE:
+        return {"early": _fixed_answer(OUT_OF_SCOPE_ANSWER, category=category)}
+    if category == AMBIGUOUS:
+        candidates = (pending_intent or {}).get("candidates") or []
+        result = _clarify_payload(question, candidates)
+        result["category"] = AMBIGUOUS
+        return {"early": result}
+
+    tool_calls: list[dict] = []
+    job_out: dict | None = None
+    evidence: list[dict] = []
+
+    if category == JOB_ABILITY:
+        target = resolve_job_target(db, question, pending_intent)
+        if target["status"] == "none":
+            terms = extract_job_terms(question)
+            target = match_extracted_terms(db, terms)
+            if target["status"] != "none":
+                tool_calls.append(
+                    {"tool": "list_jobs", "input": terms or {}, "output_count": len(target.get("candidates") or []) or (1 if target.get("job") else 0)}
+                )
+            if target["status"] == "none":
+                # 不针对具体岗位：按通用能力标准检索知识库
+                evidence = build_evidence(retrieve_doc_segments(db, question, JOB_ABILITY))
+        if target["status"] == "ambiguous":
+            return {"early": _clarify_payload(
+                question, target.get("candidates") or [], base=JOB_CLARIFY_ANSWER
+            )}
+        if target["status"] == "department_only":
+            return {"early": _clarify_payload(
+                question,
+                target.get("candidates") or [],
+                extra="该部门下有多个岗位，",
+                base=JOB_CLARIFY_ANSWER,
+            )}
+        if target["status"] == "specific":
+            profile = job_profile(db, target["job"])
+            tool_calls.append(
+                {
+                    "tool": "get_job_profile",
+                    "input": {
+                        "department_name": profile["department_name"],
+                        "job_name": profile["job_name"],
+                    },
+                    "output_count": len(profile["requirements"]),
+                }
+            )
+            evidence = build_evidence(job_evidence(profile))
+            job_out = profile
+            if not evidence:
+                result = _fixed_answer(FALLBACK_ANSWER, category=category)
+                result["job"] = job_out
+                return {"early": result}
+    else:
+        domain = category if category in (INTERVIEW_EVAL, PROCESS_RULE, BUSINESS_FAQ) else None
+        evidence = build_evidence(retrieve_doc_segments(db, question, domain))
+
+    return {"category": category, "evidence": evidence, "job": job_out, "tool_calls": tool_calls}
+
+
 def answer_question(
     db: Session,
     question: str,
@@ -401,82 +472,219 @@ def answer_question(
         result["latency_ms"] = _elapsed()
         return result
 
-    category = classify_question(question, pending_intent=pending_intent, history=history)
-    # 问题明显在问某个岗位或某项能力的标准，但分类器判为模糊时，交给岗位分支处理
-    if category == AMBIGUOUS and (has_job_target_hint(question) or has_standard_hint(question)):
-        category = JOB_ABILITY
-    if category == OUT_OF_SCOPE:
-        result = _fixed_answer(OUT_OF_SCOPE_ANSWER, category=category)
+    routed = _route(db, question, pending_intent=pending_intent, history=history)
+    if "early" in routed:
+        result = routed["early"]
         result["latency_ms"] = _elapsed()
         return result
-    if category == AMBIGUOUS:
-        candidates = (pending_intent or {}).get("candidates") or []
-        result = _clarify_payload(question, candidates)
-        result["category"] = AMBIGUOUS
-        result["latency_ms"] = _elapsed()
-        return result
-
-    tool_calls: list[dict] = []
-    job_out: dict | None = None
-    evidence: list[dict] = []
-
-    if category == JOB_ABILITY:
-        target = resolve_job_target(db, question, pending_intent)
-        if target["status"] == "none":
-            terms = extract_job_terms(question)
-            target = match_extracted_terms(db, terms)
-            if target["status"] != "none":
-                tool_calls.append(
-                    {"tool": "list_jobs", "input": terms or {}, "output_count": len(target.get("candidates") or []) or (1 if target.get("job") else 0)}
-                )
-            if target["status"] == "none":
-                # 不针对具体岗位：按通用能力标准检索知识库
-                evidence = build_evidence(retrieve_doc_segments(db, question, JOB_ABILITY))
-        if target["status"] == "ambiguous":
-            result = _clarify_payload(
-                question, target.get("candidates") or [], base=JOB_CLARIFY_ANSWER
-            )
-            result["latency_ms"] = _elapsed()
-            return result
-        if target["status"] == "department_only":
-            result = _clarify_payload(
-                question,
-                target.get("candidates") or [],
-                extra="该部门下有多个岗位，",
-                base=JOB_CLARIFY_ANSWER,
-            )
-            result["latency_ms"] = _elapsed()
-            return result
-        if target["status"] == "specific":
-            profile = job_profile(db, target["job"])
-            tool_calls.append(
-                {
-                    "tool": "get_job_profile",
-                    "input": {
-                        "department_name": profile["department_name"],
-                        "job_name": profile["job_name"],
-                    },
-                    "output_count": len(profile["requirements"]),
-                }
-            )
-            evidence = build_evidence(job_evidence(profile))
-            job_out = profile
-            if not evidence:
-                result = _fixed_answer(FALLBACK_ANSWER, category=category)
-                result["job"] = job_out
-                result["latency_ms"] = _elapsed()
-                return result
-    else:
-        domain = category if category in (INTERVIEW_EVAL, PROCESS_RULE, BUSINESS_FAQ) else None
-        evidence = build_evidence(retrieve_doc_segments(db, question, domain))
 
     result = _answer_from_evidence(
         question=question,
-        category=category,
-        evidence=evidence,
+        category=routed["category"],
+        evidence=routed["evidence"],
         history=history,
-        job=job_out,
-        tool_calls=tool_calls,
+        job=routed["job"],
+        tool_calls=routed["tool_calls"],
     )
     result["latency_ms"] = _elapsed()
     return result
+
+
+# ---------- SSE 流式问答 ----------
+
+_ANSWER_KEY_RE = re.compile(r'"answer"\s*:\s*"')
+
+
+class _AnswerDeltaExtractor:
+    """从流式 JSON 原文中增量提取 answer 字段文本（跨 chunk 状态机）。
+
+    模型输出形如 {"answer": "…", "answerable": true, "used_source_ids": [...]}，
+    生成过程中 answer 字符串可能被任意切分且含转义序列；本提取器扫描已累积的
+    原文，返回自上次调用以来新解码出的明文。未闭合前输出为临时内容，最终以
+    parse_and_validate 校验后的 final 结果为准。
+    """
+
+    _ESCAPES = {'"': '"', "\\": "\\", "/": "/", "n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f"}
+
+    def __init__(self) -> None:
+        self._raw = ""
+        self._scan = 0  # 明文扫描位置（answer 开引号之后）
+        self._started = False
+        self._closed = False
+
+    def feed(self, chunk: str) -> str:
+        """喂入一个原始 chunk，返回新解码出的明文增量（无则空串）。"""
+        if self._closed or not chunk:
+            return ""
+        self._raw += chunk
+        if not self._started:
+            m = _ANSWER_KEY_RE.search(self._raw)
+            if not m:
+                return ""
+            self._started = True
+            self._scan = m.end()
+        raw = self._raw
+        n = len(raw)
+        out: list[str] = []
+        i = self._scan
+        while i < n:
+            ch = raw[i]
+            if ch == "\\":
+                seq = self._decode_escape(raw, i)
+                if seq is None:  # 转义序列被 chunk 切断，等待下个 chunk
+                    break
+                value, length = seq
+                out.append(value)
+                i += length
+                continue
+            if ch == '"':
+                self._closed = True
+                break
+            out.append(ch)
+            i += 1
+        self._scan = i
+        return "".join(out)
+
+    def _decode_escape(self, raw: str, i: int) -> tuple[str, int] | None:
+        """解析 raw[i:] 起始的转义序列，返回 (明文, 消费长度)；被切断返回 None。"""
+        if i + 1 >= len(raw):
+            return None
+        esc = raw[i + 1]
+        if esc == "u":
+            if i + 6 > len(raw):
+                return None
+            try:
+                return chr(int(raw[i + 2 : i + 6], 16)), 6
+            except ValueError:
+                return "", 6  # 非法 \\u 丢弃
+        value = self._ESCAPES.get(esc)
+        if value is None:
+            return "", 2  # 未知转义丢弃
+        return value, 2
+
+
+def _stream_raw_answer(
+    question: str, evidence: list[dict], history_context: str, tool_calls: list[dict] | None
+) -> Iterator[str]:
+    """流式调用 LLM：逐 chunk 产出原始 JSON 文本（埋点上下文由调用方线程绑定）。"""
+    pv_token = set_prompt_version(PROMPT_VERSION)
+    ids_token = set_retrieval_ids([item["segment_id"] for item in evidence])
+    tool_token = set_tool_calls(tool_calls)
+    try:
+        client = get_model_client()
+        for chunk in client.chat_model.stream(
+            [
+                SystemMessage(content=_SYSTEM_PROMPT),
+                HumanMessage(content=_build_user_message(question, evidence, history_context)),
+            ]
+        ):
+            content = getattr(chunk, "content", None)
+            if isinstance(content, list):
+                # 多模态 content：仅取文本片段
+                content = " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
+            if content:
+                yield str(content)
+    finally:
+        reset_tool_calls(tool_token)
+        reset_retrieval_ids(ids_token)
+        reset_prompt_version(pv_token)
+
+
+def stream_answer_events(
+    db: Session,
+    question: str,
+    *,
+    session_id: str | None = None,
+    history: list[dict] | None = None,
+    pending_intent: dict | None = None,
+) -> Iterator[tuple[str, dict]]:
+    """流式问答主入口：产出 (event, data) 序列。
+
+    event 流程：delta（增量回答文本，可多次）→ final（完整结果，结构与
+    answer_question 返回一致）。meta 帧由 API 层生成（携带 request_id）。
+    模型输出为 JSON 包裹，delta 是 answer 字段的临时流式内容；校验/重试可能
+    修正已流出的文本，前端以 final 覆盖渲染。
+    """
+    started = time.perf_counter()
+
+    def _elapsed() -> int:
+        return int((time.perf_counter() - started) * 1000)
+
+    def _emit_fixed(result: dict) -> Iterator[tuple[str, dict]]:
+        """固定答案路径：一次性流出全文后给 final。"""
+        text = str((result.get("answer") or {}).get("answer") or "")
+        if text:
+            yield ("delta", {"text": text})
+        result["latency_ms"] = _elapsed()
+        yield ("final", result)
+
+    question = (question or "").strip()
+
+    if not settings.QA_ENABLED:
+        yield from _emit_fixed(_fixed_answer(MAINTENANCE_ANSWER, degraded=True))
+        return
+    if not question:
+        yield from _emit_fixed(_clarify_payload("", []))
+        return
+
+    routed = _route(db, question, pending_intent=pending_intent, history=history)
+    if "early" in routed:
+        yield from _emit_fixed(routed["early"])
+        return
+
+    category = routed["category"]
+    evidence = routed["evidence"]
+    job = routed["job"]
+    tool_calls = routed["tool_calls"]
+
+    if not evidence:
+        result = _fixed_answer(FALLBACK_ANSWER, category=category, latency_ms=_elapsed())
+        if job:
+            result["job"] = job
+        yield ("final", result)
+        return
+
+    # 历史上下文只计算一次：轮数超标时触发一次摘要调用，校验重试复用同一上下文
+    history_context = _history_context(history)
+    extractor = _AnswerDeltaExtractor()
+    raw = ""
+    try:
+        for chunk in _stream_raw_answer(question, evidence, history_context, tool_calls):
+            raw += chunk
+            delta = extractor.feed(chunk)
+            if delta:
+                yield ("delta", {"text": delta})
+    except Exception as e:
+        logger.warning("制度问答流式生成失败：%s", e)
+        result = _fixed_answer(FALLBACK_ANSWER, category=category, degraded=True, latency_ms=_elapsed())
+        if job:
+            result["job"] = job
+        yield ("final", result)
+        return
+
+    result = parse_and_validate(raw, evidence, question)
+    if not result:
+        logger.warning("制度问答输出校验不通过，重试一次")
+        try:
+            raw = _invoke_answer(question, evidence, history_context, tool_calls)
+            result = parse_and_validate(raw, evidence, question)
+        except Exception as e:
+            logger.warning("制度问答重试失败：%s", e)
+    if not result:
+        result = _fixed_answer(FALLBACK_ANSWER, category=category, latency_ms=_elapsed())
+        if job:
+            result["job"] = job
+        yield ("final", result)
+        return
+    yield (
+        "final",
+        {
+            "category": category,
+            "hit": True,
+            "answer": result,
+            "pending_intent": None,
+            "degraded": not result["grounded"],
+            "job": job,
+            "latency_ms": _elapsed(),
+        },
+    )

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import Icon from '../components/Icon'
 import Modal, { ModalHeader } from '../components/Modal'
 import { useApp } from '../context/AppContext'
-import { API_BASE, apiFetch, pollTask } from '../utils/api'
+import { API_BASE, apiFetch } from '../utils/api'
 import { clearActiveRequestId, setActiveRequestId } from '../utils/requestContext'
 
 /**
@@ -205,6 +205,7 @@ export default function KnowledgeQA() {
     return items.slice(-8) // 与后端 QA_MAX_HISTORY_TURNS 对齐，超出的由后端截断/摘要
   }
 
+  // 发送提问：SSE 流式接收回答（meta → delta* → final），delta 渐进渲染，final 为权威内容覆盖
   const ask = async (text) => {
     const question = (text ?? input).trim()
     if (!question || thinking) return
@@ -212,9 +213,24 @@ export default function KnowledgeQA() {
     setMessages((prev) => [...prev, userMessage])
     setInput('')
     setThinking(true)
-    let requestId = null
+    const streamId = `a-${Date.now() + 1}`
+    let firstDelta = true
+    const appendDelta = (delta) => {
+      if (firstDelta) {
+        firstDelta = false
+        setThinking(false) // 收到首个增量后关闭“检索中”提示
+      }
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === streamId ? { ...m, answer: { ...m.answer, answer: (m.answer?.answer || '') + delta } } : m,
+        ),
+      )
+    }
+    // 流式读取超时保护：回答长时间无数据时中断并提示
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 180_000)
     try {
-      const res = await apiFetch(`${API_BASE}/qa/ask`, {
+      const res = await apiFetch(`${API_BASE}/qa/ask/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -223,37 +239,97 @@ export default function KnowledgeQA() {
           history: buildHistory(),
           pending_intent: pendingIntent,
         }),
+        signal: controller.signal,
       })
-      const json = await res.json()
-      if (!res.ok || json.code !== 0) throw new Error(json.message || '提问失败')
-      requestId = json.data?.request_id
-      if (!requestId) throw new Error('未返回任务标识')
-      requestIdRef.current = requestId
-      setActiveRequestId(requestId)
-      const task = await pollTask(requestId, { interval: 1500, timeout: 90000 })
-      const data = task.result || {}
+      if (!res.ok) {
+        let msg = `请求失败（${res.status}）`
+        try {
+          const j = await res.json()
+          msg = j.detail || j.message || msg
+        } catch { /* 非 JSON 响应体，使用默认文案 */ }
+        throw new Error(msg)
+      }
+      // 流式占位气泡：delta 到达前显示为空，由“检索中”提示覆盖
       setMessages((prev) => [
         ...prev,
         {
-          id: `a-${Date.now()}`,
+          id: streamId,
           role: 'assistant',
-          category: data.category,
-          hit: Boolean(data.hit),
-          answer: data.answer || {},
-          job: data.job || null,
-          pendingIntent: data.pending_intent || null,
+          answer: { answer: '', answerable: true, citations: [], grounded: true },
         },
       ])
+
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder('utf-8')
+      let buf = ''
+      let finalData = null
+      let errorMsg = null
+      const handleBlock = (block) => {
+        let event = 'message'
+        const dataLines = []
+        for (const line of block.split('\n')) {
+          if (line.startsWith('event:')) event = line.slice(6).trim()
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim())
+        }
+        if (!dataLines.length) return
+        let data
+        try {
+          data = JSON.parse(dataLines.join('\n'))
+        } catch {
+          return
+        }
+        if (event === 'meta') {
+          requestIdRef.current = data.request_id
+          setActiveRequestId(data.request_id)
+        } else if (event === 'delta') {
+          appendDelta(data.text || '')
+        } else if (event === 'final') {
+          finalData = data
+        } else if (event === 'error') {
+          errorMsg = data.message || '问答服务异常'
+        }
+      }
+      // SSE 帧：event:/data: 行 + 空行分隔
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buf += decoder.decode(value, { stream: true })
+        let idx
+        while ((idx = buf.indexOf('\n\n')) >= 0) {
+          handleBlock(buf.slice(0, idx))
+          buf = buf.slice(idx + 2)
+        }
+      }
+      if (errorMsg && !finalData) throw new Error(errorMsg)
+      // final 覆盖流式内容：校验/重试可能修正已流出的文本，引用编号等以 final 为准
+      const data = finalData || {}
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === streamId
+            ? {
+                id: streamId,
+                role: 'assistant',
+                category: data.category,
+                hit: Boolean(data.hit),
+                answer: data.answer || { answer: '', answerable: false, citations: [], grounded: true },
+                job: data.job || null,
+                pendingIntent: data.pending_intent || null,
+              }
+            : m,
+        ),
+      )
       setPendingIntent(data.pending_intent || null)
       refreshSessions()
     } catch (e) {
+      const reason = e.name === 'AbortError' ? '回答超时，请重试' : e.message
+      // 移除流式占位气泡，改为错误气泡
       setMessages((prev) => [
-        ...prev,
+        ...prev.filter((m) => m.id !== streamId),
         {
           id: `e-${Date.now()}`,
           role: 'assistant',
           answer: {
-            answer: `暂时无法完成本次请求：${e.message}`,
+            answer: `暂时无法完成本次请求：${reason}`,
             answerable: false,
             citations: [],
             grounded: true,
@@ -261,9 +337,10 @@ export default function KnowledgeQA() {
           pendingIntent: null,
         },
       ])
-      showToast(`问答失败：${e.message}`, 'error')
+      showToast(`问答失败：${reason}`, 'error')
     } finally {
-      clearActiveRequestId(requestId)
+      clearTimeout(timer)
+      clearActiveRequestId(requestIdRef.current)
       requestIdRef.current = null
       setThinking(false)
     }

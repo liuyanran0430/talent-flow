@@ -654,6 +654,149 @@ def test_qa_session_rename_and_delete(client, monkeypatch):
     assert client.delete("/qa/sessions/sess-rd").json()["code"] == 404
 
 
+# ---------- SSE 流式问答 ----------
+
+def _stream_fake_client(pieces):
+    """chat_model.stream 按给定片段产出原始 JSON 文本（每次一个 chunk）。"""
+    return SimpleNamespace(
+        chat_model=SimpleNamespace(
+            stream=lambda messages: (SimpleNamespace(content=p) for p in pieces)
+        )
+    )
+
+
+def _parse_sse(body: str) -> list[tuple[str, dict]]:
+    events = []
+    for block in body.strip().split("\n\n"):
+        event = None
+        data_lines = []
+        for line in block.split("\n"):
+            if line.startswith("event:"):
+                event = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].strip())
+        if event and data_lines:
+            events.append((event, json.loads("\n".join(data_lines))))
+    return events
+
+
+def test_answer_delta_extractor_chunks_and_escapes():
+    """流式 JSON 中增量提取 answer 文本：跨 chunk、转义序列被切断、引号转义。"""
+    ex = qa_service._AnswerDeltaExtractor()
+    pieces = [
+        '{"answer": "根据 [S1] 的规定，试用期',
+        "三个\\u",
+        "6708（S1）。说\\\"好\\\"。",
+        '", "answerable": true, "used_source_ids": ["S1"]}',
+    ]
+    text = "".join(ex.feed(p) for p in pieces)
+    assert text == "根据 [S1] 的规定，试用期三个月（S1）。说\"好\"。"
+    assert ex.feed("更多内容") == ""  # answer 已闭合，不再产出
+
+
+def test_ask_stream_happy_path(client, db, monkeypatch):
+    """SSE 事件序列 meta → delta* → final；delta 拼接 == final 正文；会话落库。"""
+    monkeypatch.setattr(qa_service, "classify_question", lambda *a, **k: JOB_ABILITY)
+    monkeypatch.setattr(
+        qa_service,
+        "retrieve_doc_segments",
+        lambda *a, **k: [
+            {
+                "segment_id": "DOC-001-S001",
+                "document_id": "DOC-001",
+                "document_name": "岗位能力标准",
+                "domain": "job_ability",
+                "section": "",
+                "content": "RAG 原理的判定标准是掌握检索增强生成的完整链路。",
+                "type": "text",
+                "score": 0.9,
+            }
+        ],
+    )
+    pieces = [
+        '{"answer": "根据 S1 的规定执',
+        "行（S1）。\", ",
+        '"answerable": true, "used_source_ids": ["S1"]}',
+    ]
+    monkeypatch.setattr(qa_service, "get_model_client", lambda: _stream_fake_client(pieces))
+
+    resp = client.post(
+        "/qa/ask/stream",
+        json={"question": "RAG 判定标准是什么？", "session_id": "sess-stream"},
+        headers={"X-Session-ID": "sess-stream"},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+
+    events = _parse_sse(resp.text)
+    names = [e for e, _ in events]
+    assert names[0] == "meta"
+    assert names[-1] == "final"
+    assert names.count("delta") == len(pieces) - 1  # 每个 chunk 至多产出一段增量
+
+    streamed = "".join(d["text"] for e, d in events if e == "delta")
+    assert streamed == "根据 S1 的规定执行（S1）。"
+    final = events[-1][1]
+    assert final["hit"] is True
+    assert final["answer"]["answer"] == streamed  # final 为权威内容
+    assert final["answer"]["citations"][0]["source_id"] == "S1"
+
+    # 会话按提问用户落库（HR 为首个用户 id=1）
+    from app.models import QaSession
+
+    db.expire_all()
+    session = db.query(QaSession).filter_by(session_id="sess-stream").first()
+    assert session is not None
+    assert session.user_id == 1
+
+
+def test_ask_stream_fixed_answer_single_delta(client, monkeypatch):
+    """固定答案路径（越界问题）：一条 delta 全文流出 + final。"""
+    monkeypatch.setattr(qa_service, "classify_question", lambda *a, **k: OUT_OF_SCOPE)
+    resp = client.post(
+        "/qa/ask/stream",
+        json={"question": "今天天气怎么样？", "session_id": "sess-oos"},
+    )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+    assert [e for e, _ in events] == ["meta", "delta", "final"]
+    assert events[1][1]["text"] == OUT_OF_SCOPE_ANSWER
+    assert events[2][1]["answer"]["answer"] == OUT_OF_SCOPE_ANSWER
+
+
+def test_ask_stream_invalid_output_returns_fallback(client, monkeypatch):
+    """模型输出校验不通过且重试仍失败：不流出正文，final 给固定兜底文案。"""
+    monkeypatch.setattr(qa_service, "classify_question", lambda *a, **k: BUSINESS_FAQ)
+    monkeypatch.setattr(
+        qa_service,
+        "retrieve_doc_segments",
+        lambda *a, **k: [
+            {
+                "segment_id": "DOC-001-S001",
+                "document_id": "DOC-001",
+                "document_name": "招聘制度",
+                "domain": "business_faq",
+                "section": "",
+                "content": "简历解析失败请手动补全信息。",
+                "type": "text",
+                "score": 0.9,
+            }
+        ],
+    )
+    # 流式输出非法 JSON；重试的 invoke 同样失败（fake 无 invoke）
+    monkeypatch.setattr(qa_service, "get_model_client", lambda: _stream_fake_client(["这不是 JSON"]))
+    resp = client.post(
+        "/qa/ask/stream",
+        json={"question": "简历解析失败怎么办？", "session_id": "sess-fb"},
+    )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+    assert [e for e, _ in events] == ["meta", "final"]
+    final = events[-1][1]
+    assert final["hit"] is False
+    assert final["answer"]["answer"] == FALLBACK_ANSWER
+
+
 def test_qa_session_rename_requires_nonempty_title(client, monkeypatch):
     response = client.patch("/qa/sessions/none", json={"title": " "})
     assert response.status_code == 422
